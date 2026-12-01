@@ -35,6 +35,41 @@ def model_name():
     return engine.CATALOG[_engine.wanted]["name"]
 
 
+AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".mp4", ".mov", ".mkv", ".webm", ".ogg", ".opus", ".flac", ".aac", ".wma"}
+
+
+def compare_clips(clips, models=None, progress=log):
+    """Downloaded models (the current one first) over the clips -> (markdown report, saved path)."""
+    from . import compare
+
+    current = _engine.wanted
+    models = models or sorted((m for m in engine.CATALOG if engine.model_ready(m)), key=lambda m: m != current)
+    for m in [m for m in models if not engine.model_ready(m)]:
+        progress(f"{m}: not downloaded, skipped")
+        models.remove(m)
+    results = compare.run(_engine, models, clips, progress=progress)
+    names = {m: engine.CATALOG[m]["name"] for m in engine.CATALOG}
+    report = compare.render(results, clips, names, current=current, header=_engine.runtime())
+    return report, store.save_comparison(report)
+
+
+def cmd_compare(a):
+    from . import compare
+
+    files = []
+    for p in map(Path, a.paths):
+        files += sorted(f for f in p.iterdir() if f.suffix.lower() in AUDIO_SUFFIXES) if p.is_dir() else [p]
+    clips = []
+    for f in files:
+        ref = f.with_suffix(".txt")
+        clips.append(compare.Clip(f.name, engine.load_audio(f), ref.read_text("utf-8").strip() if ref.exists() else None))
+    if not clips:
+        sys.exit("No audio files to compare.")
+    report, path = compare_clips(clips, a.models.split(",") if a.models else None)
+    print(report)
+    log(f"Saved {path}")
+
+
 def cmd_transcribe(a):
     _engine.model_id = a.model
     segments = transcribe_path(a.path, a.diarize)
@@ -193,6 +228,10 @@ def main():
     d.add_argument("model", nargs="?", choices=list(engine.CATALOG))
     d.set_defaults(fn=cmd_download)
     sub.add_parser("models", help="List speech models; * marks the selected one").set_defaults(fn=cmd_models)
+    cp = sub.add_parser("compare", help="Run the downloaded models over audio files and compare speed and text")
+    cp.add_argument("paths", nargs="+", help="audio files or folders; a .txt with the same name is the reference text")
+    cp.add_argument("--models", help="comma-separated ids (default: every downloaded model)")
+    cp.set_defaults(fn=cmd_compare)
     sub.add_parser("mcp", help="Run the stdio MCP server").set_defaults(fn=cmd_mcp)
     c = sub.add_parser("connect", help="Register the MCP server with installed agents (claude, codex, cursor)")
     c.add_argument("harness", nargs="?")

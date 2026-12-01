@@ -1,5 +1,7 @@
 # Installs (or updates) Voicely for Windows: Python + app + models in ~/.voicely,
 # `voicely` on PATH via ~/.local/bin, and a Start Menu shortcut. Transcripts stay in Documents\Voicely.
+# -Cuda: run the models on an NVIDIA GPU (sherpa-onnx CUDA 12 build + CUDA runtime and cuDNN 9, about 1.5 GB more).
+param([switch]$Cuda)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $HOME '.voicely'
 $scripts = Join-Path $root 'env\Scripts'
@@ -13,6 +15,15 @@ uv venv (Join-Path $root 'env') --python 3.12 --managed-python --allow-existing
 if ($LASTEXITCODE) { throw 'uv venv failed' }
 uv pip install --python (Join-Path $scripts 'python.exe') --link-mode copy --reinstall-package voicely $PSScriptRoot
 if ($LASTEXITCODE) { throw 'uv pip install failed' }
+if ($Cuda) {
+    # The newest sherpa-onnx with a Windows CUDA wheel; the nvidia-* wheels bring the DLLs, no CUDA toolkit needed.
+    # The CPU build ships the same files in sherpa-onnx-core, so it goes first or would delete them later.
+    uv pip uninstall --python (Join-Path $scripts 'python.exe') sherpa-onnx sherpa-onnx-core
+    uv pip install --python (Join-Path $scripts 'python.exe') --link-mode copy `
+        --find-links https://k2-fsa.github.io/sherpa/onnx/cuda.html 'sherpa-onnx==2.0.1+cuda12.cudnn9' `
+        'nvidia-cuda-runtime-cu12' 'nvidia-cublas-cu12' 'nvidia-cufft-cu12' 'nvidia-cudnn-cu12>=9,<10'
+    if ($LASTEXITCODE) { throw 'CUDA install failed' }
+}
 
 New-Item -ItemType Directory -Force $bin | Out-Null
 Copy-Item (Join-Path $scripts 'voicely.exe') $bin -Force

@@ -1,0 +1,102 @@
+"""Phrase-by-phrase transcription: every dictation is cut at pauses, phrases decode while you speak.
+Run: python tests/test_dictation.py"""
+import os
+import tempfile
+import threading
+
+import numpy as np
+
+os.environ["VOICELY_HOME"] = tempfile.mkdtemp()
+from voicely import engine  # noqa: E402
+
+SR = engine.SR
+
+
+class Front:
+    def __init__(self, start, samples):
+        self.start, self.samples = start, samples
+
+
+class EnergyVad:
+    """The sherpa-onnx VoiceActivityDetector interface over a plain energy gate: a pause is 0.4 s of zeros."""
+    def __init__(self):
+        self.pos, self.run_start, self.silence, self.buf, self.out = 0, None, 0, [], []
+
+    def accept_waveform(self, x):
+        for v in np.asarray(x):
+            if v != 0:
+                if self.run_start is None:
+                    self.run_start, self.buf = self.pos, []
+                self.buf.append(v)
+                self.silence = 0
+            elif self.run_start is not None:
+                self.silence += 1
+                if self.silence >= 0.4 * SR:
+                    self._emit()
+            self.pos += 1
+
+    def _emit(self):
+        self.out.append(Front(self.run_start, np.array(self.buf, np.float32)))
+        self.run_start = None
+
+    def flush(self):
+        if self.run_start is not None:
+            self._emit()
+
+    def empty(self):
+        return not self.out
+
+    @property
+    def front(self):
+        return self.out[0]
+
+    def pop(self):
+        self.out.pop(0)
+
+
+engine.new_vad = EnergyVad
+speech, pause = np.full(SR, 0.1, np.float32), np.zeros(SR, np.float32)
+
+
+class FakeEngine(engine.Engine):
+    def __init__(self, fail=False):
+        super().__init__()
+        self.decoded, self.first, self.fail = [], threading.Event(), fail
+
+    def decode(self, offset, chunk):
+        if self.fail:
+            raise RuntimeError("decoder crashed")
+        self.decoded.append((round(offset, 2), round(len(chunk) / SR, 2)))
+        self.first.set()
+        return [{"start": offset, "end": offset + len(chunk) / SR, "text": f"phrase{len(self.decoded)}", "words": []}]
+
+
+# A short clip with a pause is no longer decoded whole: a language switch after the pause used to vanish.
+e = FakeEngine()
+chunks = list(e._chunks(np.concatenate([pause, speech, pause, speech, pause])))
+assert [(round(o, 2), round(len(c) / SR, 2)) for o, c in chunks] == [(0.8, 1.4), (2.8, 1.4)]  # 0.2 s kept around
+
+# Silence the VAD calls nothing still yields a short clip whole, so a quiet "да" is not lost.
+quiet = np.full(SR, 0.0, np.float32)
+assert [len(c) for _, c in e._chunks(quiet)] == [SR]
+assert list(e._chunks(np.zeros(30 * SR, np.float32))) == []  # but long silence is just silence
+
+# While recording: the first phrase is decoded before the hotkey is pressed again.
+e = FakeEngine()
+d = engine.Dictation(e)
+for block in np.split(np.concatenate([pause, speech, pause]), 60):  # 50 ms blocks, as Capture delivers them
+    d.accept(block)
+assert e.first.wait(5), "the first phrase waited for the end of the recording"
+d.accept(speech)
+segments = d.finish()
+assert [s["text"] for s in segments] == ["phrase1", "phrase2"] and e.decoded == [(0.8, 1.4), (2.8, 1.2)]
+
+# A failing decoder surfaces at finish, where the app keeps the audio and reports it.
+d = engine.Dictation(FakeEngine(fail=True))
+d.accept(np.concatenate([speech, pause]))
+try:
+    d.finish()
+    raise SystemExit("the decoder error was swallowed")
+except RuntimeError as err:
+    assert "decoder crashed" in str(err)
+print("ok")

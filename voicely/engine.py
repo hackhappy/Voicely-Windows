@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,8 @@ SR = 16000
 HOME = Path(os.environ.get("VOICELY_HOME") or Path.home() / ".voicely")
 MODELS = HOME / "models"
 CONFIG = HOME / "config.json"
+VOCABULARY = HOME / "vocabulary.txt"  # terms to spell right: Parakeet and Qwen3-ASR take them as hotwords
+HOTWORDS_SCORE = 1.5
 SEGMENTATION = MODELS / "sherpa-onnx-pyannote-segmentation-3-0"
 EMBEDDING = MODELS / "wespeaker_en_voxceleb_resnet34_LM.onnx"
 VAD = MODELS / "silero_vad.onnx"
@@ -73,8 +76,10 @@ CATALOG = {
     },
 }
 DEFAULT_MODEL = "parakeet-ultra"
-# Whole-clip decoding up to this length; longer audio is cut at pauses by the VAD.
+# Every recording is cut into phrases at pauses; a clip up to this length with no phrase found is decoded whole.
 MAX_DIRECT_SECONDS = 25
+VAD_WINDOW = 512  # samples per Silero VAD step
+PAD_SECONDS = 0.2
 THREADS = max(1, (os.cpu_count() or 2) // 2)
 # A loaded Parakeet holds 0.7-1.6 GB of RAM (Whisper up to 4.3 GB), so it only stays while it is in use.
 IDLE_UNLOAD_SECONDS = 300
@@ -97,6 +102,81 @@ def read_config():
 def selected_model():
     model = read_config().get("model")
     return model if model in CATALOG else DEFAULT_MODEL
+
+
+# ---------- where the models run ----------
+
+PROVIDERS = ("auto", "cuda", "cpu")
+# What onnxruntime's CUDA provider loads: CUDA 12 runtime, cuBLAS, cuFFT and cuDNN 9.
+CUDA_DLLS = ("cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll", "cufft64_11.dll", "cudnn64_9.dll")
+
+
+def provider_setting():
+    """config.json "provider": auto | cuda | cpu; VOICELY_PROVIDER overrides it for benchmarks."""
+    value = str(os.environ.get("VOICELY_PROVIDER") or read_config().get("provider") or "auto").lower()
+    return value if value in PROVIDERS else "auto"
+
+
+def pick_provider(setting, cuda_build, cuda_error):
+    """-> (provider, note for the log). A broken CUDA setup falls back to the CPU and never stops dictation."""
+    if setting == "cpu":
+        return "cpu", ""
+    if not cuda_build:
+        return "cpu", ("this sherpa-onnx is the CPU build; reinstall with install.ps1 -Cuda" if setting == "cuda" else "")
+    if cuda_error:
+        return "cpu", f"CUDA unavailable: {cuda_error}; using the CPU"
+    return "cuda", ""
+
+
+def cuda_build():
+    """The installed sherpa-onnx is the +cuda12.cudnn9 wheel."""
+    from importlib.metadata import version
+
+    return "+cuda" in version("sherpa-onnx")
+
+
+def _cuda_dirs():
+    """bin folders of the nvidia-*-cu12 wheels (install.ps1 -Cuda) and of an installed CUDA 12 toolkit."""
+    import importlib.util
+
+    spec = importlib.util.find_spec("nvidia")
+    dirs = [d for root in (spec.submodule_search_locations if spec else []) for d in Path(root).glob("*/bin")]
+    dirs += [Path(v) / "bin" for k, v in sorted(os.environ.items()) if k.upper().startswith("CUDA_PATH_V12")]
+    return [d for d in dirs if d.is_dir()]
+
+
+_cuda = {}
+
+
+def cuda_error():
+    """None when an NVIDIA GPU and every DLL the CUDA provider needs load; else what is missing. Checked once."""
+    if "error" in _cuda:
+        return _cuda["error"]
+    _cuda["error"] = error = _probe_cuda()
+    return error
+
+
+def _probe_cuda():
+    try:
+        nvcuda = ctypes.WinDLL("nvcuda.dll")
+    except OSError:
+        return "no NVIDIA driver"
+    count, device, name = ctypes.c_int(), ctypes.c_int(), ctypes.create_string_buffer(256)
+    if nvcuda.cuInit(0) or nvcuda.cuDeviceGetCount(ctypes.byref(count)) or count.value < 1:
+        return "no CUDA GPU"
+    if not nvcuda.cuDeviceGet(ctypes.byref(device), 0) and not nvcuda.cuDeviceGetName(name, 256, device):
+        _cuda["device"] = name.value.decode(errors="replace")
+    dirs = _cuda_dirs()
+    for d in dirs:
+        os.add_dll_directory(str(d))
+    # cuDNN loads its sub-libraries by name at run time, through PATH.
+    os.environ["PATH"] = os.pathsep.join([*map(str, dirs), os.environ.get("PATH", "")])
+    for dll in CUDA_DLLS:
+        try:
+            ctypes.WinDLL(dll)
+        except OSError:
+            return f"{dll} not found"
+    return None
 
 
 def model_dir(model_id):
@@ -192,12 +272,148 @@ def load_audio(path):
     return np.frombuffer(out.stdout, np.float32).copy()
 
 
+def new_vad():
+    """Silero VAD: a phrase ends after 0.4 s of silence, and none runs past 20 s."""
+    import sherpa_onnx
+
+    config = sherpa_onnx.VadModelConfig(
+        silero_vad=sherpa_onnx.SileroVadModelConfig(
+            model=str(VAD), min_silence_duration=0.4, min_speech_duration=0.25, max_speech_duration=20,
+        ),
+        sample_rate=SR,
+    )
+    return sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=60)
+
+
+def padded(samples, start, length):
+    """(offset_seconds, samples) of a VAD region with PAD_SECONDS of context on both sides, so no word is clipped."""
+    pad = int(PAD_SECONDS * SR)
+    a, b = max(0, start - pad), min(len(samples), start + length + pad)
+    return a / SR, samples[a:b]
+
+
+class Dictation:
+    """Transcribes a dictation phrase by phrase while it is recorded: by the second hotkey press only the
+    last phrase is left to decode. Feed it the microphone blocks, then call finish() for the segments."""
+
+    def __init__(self, engine):
+        self.engine, self.vad = engine, new_vad()
+        self.blocks, self.pending, self.found = [], np.zeros(0, np.float32), False
+        self.segments, self.error, self.queue = [], None, queue.Queue()
+        self.worker = threading.Thread(target=self._work, daemon=True)
+        self.worker.start()
+
+    def accept(self, block):
+        block = np.asarray(block, np.float32)
+        self.blocks.append(block)
+        self.pending = np.concatenate([self.pending, block])
+        whole = len(self.pending) // VAD_WINDOW * VAD_WINDOW
+        for i in range(0, whole, VAD_WINDOW):
+            self.vad.accept_waveform(self.pending[i:i + VAD_WINDOW])
+        self.pending = self.pending[whole:]
+        self._drain()
+
+    def _drain(self):
+        while not self.vad.empty():
+            self.found = True
+            # The VAD reports a phrase 0.4 s after it ends, so its right-hand context is already recorded.
+            self.queue.put(padded(np.concatenate(self.blocks), self.vad.front.start, len(self.vad.front.samples)))
+            self.vad.pop()
+
+    def _work(self):
+        while (item := self.queue.get()) is not None:
+            if self.error is None:
+                try:
+                    self.segments += self.engine.decode(*item)
+                except Exception as e:
+                    self.error = e
+
+    def finish(self):
+        if len(self.pending):
+            self.vad.accept_waveform(self.pending)
+        self.vad.flush()
+        self._drain()
+        audio = np.concatenate(self.blocks) if self.blocks else np.zeros(0, np.float32)
+        if not self.found and len(audio) >= SR // 10 and self.engine.whole_clip_fallback(audio):
+            self.queue.put((0.0, audio))
+        self.queue.put(None)
+        self.worker.join()
+        if self.error:
+            raise self.error
+        return sorted(self.segments, key=lambda s: s["start"])
+
+
+def vocabulary():
+    """Terms from vocabulary.txt that the model should spell right, one per line ("term" or "term :boost")."""
+    try:
+        lines = VOCABULARY.read_text("utf-8-sig").splitlines()
+    except OSError:
+        return []
+    return [s for s in (line.strip() for line in lines) if s and not s.startswith("#")]
+
+
+def bpe_vocab(tokens, target):
+    """sherpa-onnx encodes hotwords with a sentencepiece vocab; NeMo models ship only tokens.txt ("piece id")."""
+    if not target.exists():
+        lines = []
+        for line in Path(tokens).read_text("utf-8").splitlines():
+            piece, _, index = line.rpartition(" ")
+            if piece and piece not in ("<blk>", "<unk>", "<pad>"):
+                lines.append(f"{piece}\t-{int(index)}\n")  # score = -rank, as sentencepiece writes BPE vocabs
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("".join(lines), "utf-8")
+    return target
+
+
+def _hotwords(model_id, path):
+    """Beam-search arguments that bias a transducer towards the vocabulary; none without one."""
+    terms = vocabulary()
+    if not terms:
+        return {}
+    hotwords = HOME / "hotwords.txt"  # vocabulary.txt without comments, the format sherpa-onnx reads
+    hotwords.write_text("".join(t + "\n" for t in terms), "utf-8")
+    return {
+        "decoding_method": "modified_beam_search", "hotwords_file": str(hotwords), "hotwords_score": HOTWORDS_SCORE,
+        "modeling_unit": "bpe", "bpe_vocab": str(bpe_vocab(path / "tokens.txt", HOME / "bpe" / f"{model_id}.vocab")),
+    }
+
+
+def _create(sherpa_onnx, model_id, provider):
+    """The recognizer for one catalogue entry on "cpu" or "cuda"."""
+    path, model = model_dir(model_id), CATALOG[model_id]
+    common = {"num_threads": THREADS, "provider": provider}
+    if model.get("whisper"):
+        prefix = model["whisper"]
+        return sherpa_onnx.OfflineRecognizer.from_whisper(
+            encoder=str(path / f"{prefix}-encoder.int8.onnx"),
+            decoder=str(path / f"{prefix}-decoder.int8.onnx"),
+            tokens=str(path / f"{prefix}-tokens.txt"),
+            language="",  # detect it
+            **common,
+        )
+    if model.get("omnilingual"):
+        return sherpa_onnx.OfflineRecognizer.from_omnilingual_asr_ctc(
+            model=str(path / "model.int8.onnx"), tokens=str(path / "tokens.txt"), **common,
+        )
+    return sherpa_onnx.OfflineRecognizer.from_transducer(
+        encoder=str(path / "encoder.int8.onnx"),
+        decoder=str(path / model.get("decoder", "decoder.int8.onnx")),
+        joiner=str(path / model.get("joiner", "joiner.int8.onnx")),
+        tokens=str(path / "tokens.txt"),
+        model_type="nemo_transducer",
+        **common,
+        **_hotwords(model_id, path),
+    )
+
+
 class Engine:
     """Lazily loaded recognizer + diarizer, shared by the tray app, CLI and MCP server."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._asr = self._loaded = self._vad_config = self._diarizer = self._watcher = None
+        self._asr = self._loaded = self._diarizer = self._watcher = None
+        self.provider = None  # where the loaded model runs: "cpu" or "cuda"
+        self._terms = []  # the vocabulary the loaded model was built with
         self.model_id = None  # None follows the selection in config.json; `--model` pins it
         self.last_used = time.monotonic()
 
@@ -216,6 +432,15 @@ class Engine:
             self._recognizer()
             self.last_used = time.monotonic()
 
+    def is_loaded(self, model_id):
+        return self._asr is not None and self._loaded == model_id
+
+    def runtime(self):
+        from importlib.metadata import version
+
+        where = f"CUDA ({_cuda.get('device', 'GPU')})" if self.provider == "cuda" else f"CPU, {THREADS} threads"
+        return f"Runtime: sherpa-onnx {version('sherpa-onnx')}, {where}"
+
     def _should_unload(self):
         idle = time.monotonic() - self.last_used
         return idle > IDLE_UNLOAD_SECONDS or (idle > BUSY_UNLOAD_SECONDS and system_busy())
@@ -232,62 +457,70 @@ class Engine:
         if self._watcher is None:
             self._watcher = threading.Thread(target=self._watch, daemon=True)
             self._watcher.start()
-        wanted = self.wanted
-        if self._asr is None or self._loaded != wanted:
+        wanted, terms = self.wanted, vocabulary()
+        if self._asr is None or self._loaded != wanted or self._terms != terms:  # an edited vocabulary reloads
             self._asr = None  # free the old model first: never two in RAM
             ensure_models(wanted)
             import sherpa_onnx
 
-            path, prefix = model_dir(wanted), CATALOG[wanted].get("whisper")
-            if prefix:
-                self._asr = sherpa_onnx.OfflineRecognizer.from_whisper(
-                    encoder=str(path / f"{prefix}-encoder.int8.onnx"),
-                    decoder=str(path / f"{prefix}-decoder.int8.onnx"),
-                    tokens=str(path / f"{prefix}-tokens.txt"),
-                    language="",  # detect it
-                    num_threads=THREADS,
-                )
-            elif CATALOG[wanted].get("omnilingual"):
-                self._asr = sherpa_onnx.OfflineRecognizer.from_omnilingual_asr_ctc(
-                    model=str(path / "model.int8.onnx"), tokens=str(path / "tokens.txt"), num_threads=THREADS,
-                )
-            else:
-                self._asr = sherpa_onnx.OfflineRecognizer.from_transducer(
-                    encoder=str(path / "encoder.int8.onnx"),
-                    decoder=str(path / CATALOG[wanted].get("decoder", "decoder.int8.onnx")),
-                    joiner=str(path / CATALOG[wanted].get("joiner", "joiner.int8.onnx")),
-                    tokens=str(path / "tokens.txt"),
-                    model_type="nemo_transducer",
-                    num_threads=THREADS,
-                )
-            self._loaded = wanted
-            self._vad_config = sherpa_onnx.VadModelConfig(
-                silero_vad=sherpa_onnx.SileroVadModelConfig(
-                    model=str(VAD), min_silence_duration=0.4, min_speech_duration=0.25, max_speech_duration=20,
-                ),
-                sample_rate=SR,
-            )
+            setting = provider_setting()
+            provider, note = pick_provider(setting, cuda_build(), setting != "cpu" and cuda_build() and cuda_error())
+            started = time.monotonic()
+            try:
+                self._asr = _create(sherpa_onnx, wanted, provider)
+            except Exception as e:
+                if provider == "cpu":
+                    raise
+                provider, note = "cpu", f"CUDA failed ({e}); using the CPU"
+                self._asr = _create(sherpa_onnx, wanted, provider)
+            self._loaded, self._terms, self.provider = wanted, terms, provider
+            logging.getLogger("voicely").info("%s loaded on %s in %.1f s%s", wanted, provider,
+                                              time.monotonic() - started, f" ({note})" if note else "")
+            if note:
+                log(note)
         return self._asr
 
-    def _chunks(self, samples):
-        """(offset_seconds, samples) pieces: the whole clip if short, else VAD speech regions."""
-        # Whisper invents sentences on silence, so it only ever hears what the VAD calls speech.
-        if len(samples) <= MAX_DIRECT_SECONDS * SR and "whisper" not in CATALOG[self._loaded]:
-            yield 0.0, samples
-            return
-        import sherpa_onnx
+    def whole_clip_fallback(self, samples):
+        """A short clip the VAD calls silent is still decoded whole: a quiet "да" must not vanish.
+        Not for Whisper, which invents sentences on silence."""
+        return len(samples) <= MAX_DIRECT_SECONDS * SR and "whisper" not in CATALOG.get(self.wanted, {})
 
-        vad = sherpa_onnx.VoiceActivityDetector(self._vad_config, buffer_size_in_seconds=60)
-        window = 512
-        for i in range(0, len(samples), window):
-            vad.accept_waveform(samples[i:i + window])
+    def _chunks(self, samples):
+        """(offset_seconds, samples) per phrase: speech cut at pauses, whatever the length.
+        Parakeet decoding a whole clip lost everything after a switch from Russian to English."""
+        vad, found = new_vad(), False
+        for i in range(0, len(samples) + VAD_WINDOW, VAD_WINDOW):
+            if i < len(samples):
+                vad.accept_waveform(samples[i:i + VAD_WINDOW])
+            else:
+                vad.flush()
             while not vad.empty():
-                yield vad.front.start / SR, np.asarray(vad.front.samples, np.float32)
+                found = True
+                yield padded(samples, vad.front.start, len(vad.front.samples))
                 vad.pop()
-        vad.flush()
-        while not vad.empty():
-            yield vad.front.start / SR, np.asarray(vad.front.samples, np.float32)
-            vad.pop()
+        if not found and self.whole_clip_fallback(samples):
+            yield 0.0, samples
+
+    def decode(self, offset, chunk):
+        """One phrase -> its sentence segments, offset into the recording."""
+        with self._lock:
+            segments = self._decode(self._recognizer(), offset, chunk)
+            self.last_used = time.monotonic()
+            return segments
+
+    @staticmethod
+    def _decode(asr, offset, chunk):
+        stream = asr.create_stream()
+        # Trailing silence lets the transducer flush the last word.
+        stream.accept_waveform(SR, np.concatenate([chunk, np.zeros(SR // 2, np.float32)]))
+        asr.decode_stream(stream)
+        r = stream.result
+        end = offset + len(chunk) / SR
+        if r.timestamps:
+            return sentences(r.tokens, r.timestamps, offset, end)
+        if r.text.strip():  # no token timing (Whisper, Qwen3-ASR): the phrase is the segment
+            return [{"start": offset, "end": end, "text": r.text.strip(), "words": []}]
+        return []
 
     def transcribe(self, samples):
         """16 kHz float32 -> sentence segments [{start, end, text, words: [{w, s, e}]}] in seconds."""
@@ -298,16 +531,7 @@ class Engine:
             asr = self._recognizer()
             segments = []
             for offset, chunk in self._chunks(samples):
-                stream = asr.create_stream()
-                # Trailing silence lets the transducer flush the last word.
-                stream.accept_waveform(SR, np.concatenate([chunk, np.zeros(SR // 2, np.float32)]))
-                asr.decode_stream(stream)
-                r = stream.result
-                end = offset + len(chunk) / SR
-                if r.timestamps:
-                    segments += sentences(r.tokens, r.timestamps, offset, end)
-                elif r.text.strip():  # Whisper gives no token timing: the chunk is the segment
-                    segments.append({"start": offset, "end": end, "text": r.text.strip(), "words": []})
+                segments += self._decode(asr, offset, chunk)
             self.last_used = time.monotonic()
             return segments
 
@@ -318,14 +542,17 @@ class Engine:
                 ensure_models(self.wanted)
                 import sherpa_onnx
 
+                setting = provider_setting()
+                provider, _ = pick_provider(setting, cuda_build(), setting != "cpu" and cuda_build() and cuda_error())
                 config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
                     segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
                         pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
                             model=str(SEGMENTATION / "model.onnx")
                         ),
-                        num_threads=THREADS,
+                        num_threads=THREADS, provider=provider,
                     ),
-                    embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(EMBEDDING), num_threads=THREADS),
+                    embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                        model=str(EMBEDDING), num_threads=THREADS, provider=provider),
                     clustering=sherpa_onnx.FastClusteringConfig(num_clusters=-1, threshold=0.5),
                     min_duration_on=0.3,
                     min_duration_off=0.5,

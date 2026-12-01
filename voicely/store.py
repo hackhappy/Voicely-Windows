@@ -153,6 +153,14 @@ def save_file_transcript(source, segments, model, timestamps=False, fmt="md"):
     return path
 
 
+def save_comparison(report):
+    folder = BASE / "comparisons"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{stamp()}.md"
+    _write(path, report)
+    return path
+
+
 def save_call(folder, segments, started, source_app=None):
     duration = clock(max((s["end"] for s in segments), default=0))
     md = (

@@ -23,7 +23,7 @@ import win32con
 import win32gui
 
 from . import engine, store
-from .cli import _engine, model_name, transcribe_path
+from .cli import _engine, compare_clips, model_name, transcribe_path
 
 user32, kernel32, gdi32 = ctypes.windll.user32, ctypes.windll.kernel32, ctypes.windll.gdi32
 SR = engine.SR
@@ -106,9 +106,9 @@ class Hotkey(threading.Thread):
 class Capture(threading.Thread):
     """Records one soundcard device in 50 ms blocks until stopped, into memory or a WAV file."""
 
-    def __init__(self, device, wav=None, on_level=None):
+    def __init__(self, device, wav=None, on_level=None, on_block=None):
         super().__init__(daemon=True)
-        self.device, self.wav, self.on_level = device, wav, on_level
+        self.device, self.wav, self.on_level, self.on_block = device, wav, on_level, on_block
         self.stop_flag, self.opened = threading.Event(), threading.Event()
         self.blocks, self.error = [], None
 
@@ -128,6 +128,8 @@ class Capture(threading.Thread):
                             self.blocks.append(block)
                         if self.on_level:
                             self.on_level(float(np.sqrt(np.mean(block ** 2))))
+                        if self.on_block:
+                            self.on_block(block)
             finally:
                 if sink:
                     sink.close()
@@ -480,9 +482,11 @@ class App:
         self.calls = queue.Queue()
         self.files = queue.Queue()
         self.mic = None  # Capture while dictating
+        self.dictation = None  # its phrase-by-phrase transcription
         self.transcribing = False
         self.call = None
         self.download_status = None  # what the Model menu shows while a download runs
+        self.last_audio = None  # the last dictation, in memory only, for Compare Models
         self.root = tk.Tk()
         self.root.withdraw()
         self.overlay = Overlay(self.root)
@@ -520,14 +524,22 @@ class App:
             return self.pick_model(self.cfg["model"])
         import soundcard as sc
 
-        cap = Capture(sc.default_microphone(), on_level=lambda v: self.ui(self.overlay.level, v))
+        try:  # phrases are transcribed while you speak; without it the whole recording waits for the stop
+            dictation = engine.Dictation(_engine)
+        except Exception:
+            log.exception("live transcription unavailable")
+            dictation = None
+        cap = Capture(sc.default_microphone(), on_level=lambda v: self.ui(self.overlay.level, v),
+                      on_block=dictation.accept if dictation else None)
         cap.start()
         cap.opened.wait(3)
         if cap.error or not cap.is_alive():
+            if dictation:
+                dictation.finish()  # nothing recorded: just ends its worker
             self.overlay.show("Microphone unavailable", "#ff9f0a", live=False, hide_after=3000)
             self.notify("Could not open the microphone. Check Settings › Privacy › Microphone.")
             return
-        self.mic = cap
+        self.mic, self.dictation = cap, dictation
         self.overlay.show("Listening")
         self.refresh()
         threading.Thread(target=_engine.load, daemon=True).start()  # the model loads while you speak
@@ -537,12 +549,16 @@ class App:
         self.transcribing = True
         self.overlay.show("Transcribing…", "#f2a900", live=False)
         self.refresh()
-        threading.Thread(target=self._finish_dictation, args=(cap,), daemon=True).start()
+        dictation, self.dictation = self.dictation, None
+        threading.Thread(target=self._finish_dictation, args=(cap, dictation), daemon=True).start()
 
-    def _finish_dictation(self, cap):
+    def _finish_dictation(self, cap, dictation):
         audio = cap.stop()
+        if len(audio) >= SR // 2:
+            self.last_audio = audio
         try:
-            text = " ".join(s["text"] for s in _engine.transcribe(audio)).strip()
+            segments = dictation.finish() if dictation else _engine.transcribe(audio)
+            text = " ".join(s["text"] for s in segments).strip()
         except Exception:
             log.exception("dictation transcription failed")
             kept = self._keep_audio(audio)
@@ -677,6 +693,30 @@ class App:
         self.download_status = None
         self.refresh()
 
+    def compare_last(self):
+        """Every downloaded model over the last dictation; dictation waits until the report is ready."""
+        if self.mic or self.transcribing or self.last_audio is None:
+            return
+        self.transcribing = True
+        self.refresh()
+        threading.Thread(target=self._compare, args=(self.last_audio,), daemon=True).start()
+
+    def _compare(self, audio):
+        from . import compare
+
+        try:
+            self.ui(self.overlay.show, "Comparing models…", "#0a84ff", False)
+            _, path = compare_clips([compare.Clip("Last dictation", audio)], progress=log.info)
+            self.ui(self.overlay.hide)
+            os.startfile(path)
+        except Exception as e:
+            log.exception("model comparison failed")
+            self.ui(self.overlay.hide)
+            self.notify(f"Model comparison failed: {e}")
+        finally:
+            self.transcribing = False
+            self.refresh()
+
     def delete_model(self, model_id):
         m = engine.CATALOG[model_id]
         if self.ask(f"Delete {m['name']}? This frees {m['size']} of disk space. You can download it again from the Model menu."):
@@ -769,6 +809,8 @@ class App:
                 M("Record Custom...", lambda: self.ui(self.record_hotkey)))),
             M(lambda _: self.download_status or f"Model: {engine.CATALOG[self.cfg['model']]['name']}", Menu(
                 *(model_item(i) for i in engine.CATALOG), Menu.SEPARATOR,
+                M("Compare Models on Last Dictation…", lambda: self.ui(self.compare_last),
+                  enabled=lambda _: self.last_audio is not None and not (self.mic or self.transcribing)),
                 M("Delete Downloaded Model", Menu(*(delete_item(i) for i in engine.CATALOG))))),
             M(lambda _: f"Output: {OUTPUTS[self.cfg['output']]}", Menu(*(output_item(k) for k in OUTPUTS))),
             Menu.SEPARATOR,
