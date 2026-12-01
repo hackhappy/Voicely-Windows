@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,7 @@ SR = 16000
 HOME = Path(os.environ.get("VOICELY_HOME") or Path.home() / ".voicely")
 MODELS = HOME / "models"
 CONFIG = HOME / "config.json"
-VOCABULARY = HOME / "vocabulary.txt"  # terms to spell right: Parakeet and Qwen3-ASR take them as hotwords
+VOCABULARY = HOME / "vocabulary.txt"  # "Term: alias, alias*" lines: how to spell what the model misspells
 HOTWORDS_SCORE = 1.5
 SEGMENTATION = MODELS / "sherpa-onnx-pyannote-segmentation-3-0"
 EMBEDDING = MODELS / "wespeaker_en_voxceleb_resnet34_LM.onnx"
@@ -375,12 +376,49 @@ class Dictation:
 
 
 def vocabulary():
-    """Terms from vocabulary.txt that the model should spell right, one per line ("term" or "term :boost")."""
+    """[(term, aliases)] from vocabulary.txt, one "Term: alias, alias*" per line: what a model writes
+    instead of the term. An alias ending in * takes any ending, which covers Russian cases."""
     try:
         lines = VOCABULARY.read_text("utf-8-sig").splitlines()
     except OSError:
         return []
-    return [s for s in (line.strip() for line in lines) if s and not s.startswith("#")]
+    out = []
+    for line in (s.strip() for s in lines):
+        if line and not line.startswith("#"):
+            term, _, aliases = line.partition(":")
+            out.append((term.strip(), [a.strip() for a in aliases.split(",") if a.strip()]))
+    return out
+
+
+_rules = {}
+
+
+def apply_vocabulary(text):
+    """Rewrite every alias the model wrote into its term: whole words, any case, longest alias first."""
+    entries = vocabulary()
+    key = repr(entries)
+    if key not in _rules:
+        rules = []
+        for term, aliases in entries:
+            for alias in aliases:
+                words = r"\s+".join(map(re.escape, alias.rstrip("*").split()))
+                tail = r"\w*" if alias.endswith("*") else r"(?!\w)"
+                rules.append((len(alias), re.compile(rf"(?<!\w){words}{tail}", re.IGNORECASE), term))
+        _rules.clear()
+        _rules[key] = [(p, t) for _, p, t in sorted(rules, key=lambda r: -r[0])]
+
+    def term_for(match, term):  # a sentence that began with the alias still begins with a capital
+        return term[:1].upper() + term[1:] if match.group()[:1].isupper() else term
+
+    for pattern, term in _rules[key]:
+        text = pattern.sub(lambda m: term_for(m, term), text)
+    return text
+
+
+def hotword_terms():
+    """Terms for beam-search hotwords, only with "hotwords": true in config.json: on Parakeet TDT that
+    search drops the end of a phrase now and then (sherpa-onnx 2.0.1), so plain decoding is the default."""
+    return [term for term, _ in vocabulary()] if read_config().get("hotwords") is True else []
 
 
 def bpe_vocab(tokens, target):
@@ -397,8 +435,8 @@ def bpe_vocab(tokens, target):
 
 
 def _hotwords(model_id, path):
-    """Beam-search arguments that bias a transducer towards the vocabulary; none without one."""
-    terms = vocabulary()
+    """Beam-search arguments that bias a transducer towards the vocabulary, when hotwords are on."""
+    terms = hotword_terms()
     if not terms:
         return {}
     hotwords = HOME / "hotwords.txt"  # vocabulary.txt without comments, the format sherpa-onnx reads
@@ -492,7 +530,7 @@ class Engine:
         if self._watcher is None:
             self._watcher = threading.Thread(target=self._watch, daemon=True)
             self._watcher.start()
-        wanted, terms = self.wanted, vocabulary()
+        wanted, terms = self.wanted, hotword_terms()
         if self._asr is None or self._loaded != wanted or self._terms != terms:  # an edited vocabulary reloads
             self._asr = None  # free the old model first: never two in RAM
             ensure_models(wanted)
@@ -549,18 +587,21 @@ class Engine:
 
     def _decode(self, asr, offset, chunk):
         stream = asr.create_stream()
-        tail = SR // 2  # trailing silence lets the transducer flush the last word
-        if self.provider == "cuda":  # whole seconds: cuDNN tunes kernels per input length, ~0.3 s each new one
-            tail += -(len(chunk) + tail) % SR
-        stream.accept_waveform(SR, np.concatenate([chunk, np.zeros(tail, np.float32)]))
+        # Half a second of trailing silence lets the transducer flush the last word. More changes words
+        # mid-phrase (the encoder attends to all of it), so no padding to recurring lengths for cuDNN.
+        stream.accept_waveform(SR, np.concatenate([chunk, np.zeros(SR // 2, np.float32)]))
         asr.decode_stream(stream)
         r = stream.result
         end = offset + len(chunk) / SR
         if r.timestamps:
-            return sentences(r.tokens, r.timestamps, offset, end)
-        if r.text.strip():  # no token timing (Whisper, Qwen3-ASR): the phrase is the segment
-            return [{"start": offset, "end": end, "text": r.text.strip(), "words": []}]
-        return []
+            segments = sentences(r.tokens, r.timestamps, offset, end)
+        elif r.text.strip():  # no token timing (Whisper, Qwen3-ASR): the phrase is the segment
+            segments = [{"start": offset, "end": end, "text": r.text.strip(), "words": []}]
+        else:
+            segments = []
+        for s in segments:
+            s["text"] = apply_vocabulary(s["text"])
+        return segments
 
     def transcribe(self, samples):
         """16 kHz float32 -> sentence segments [{start, end, text, words: [{w, s, e}]}] in seconds."""
