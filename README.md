@@ -12,7 +12,7 @@ Windows port of [Voicely](https://github.com/StulkovLD/Voicely) (macOS, Swift; v
 
 ```powershell
 .\install.ps1          # runs on the CPU
-.\install.ps1 -Cuda    # NVIDIA GPU: Parakeet Ultra about 7x faster
+.\install.ps1 -Cuda    # NVIDIA GPU: Parakeet Ultra about 4x faster than on the CPU
 ```
 
 Needs `uv` and `ffmpeg` on PATH. Puts Python, the app and the default model (~670 MB with diarization) in `~\.voicely`, `voicely.exe` in `~\.local\bin`, and a **Voicely** shortcut in the Start Menu.
@@ -29,16 +29,19 @@ Cutting at pauses also fixed a Parakeet Ultra bug: a short dictation that switch
 
 Tray → **Model**: a model marked `[downloaded]` is a switch; any other asks first, then downloads. **Delete Downloaded Model** frees the disk space. The choice also applies to the CLI and the MCP server.
 
-| Id | Model | Download | Languages | RAM | Speed* |
-|---|---|---|---|---|---|
-| `parakeet-ultra` (default) | Parakeet Ultra | ~640 MB | 25 European | ~1.6 GB | 2.7× |
-| `parakeet-tdt-0.6b-v3` | Parakeet V3 | ~465 MB | 25 European | ~1.5 GB | 2.8× |
-| `gigaam-v3-ru` | GigaAM V3 RU | ~160 MB | Russian only | ~1.2 GB | 5.5× |
-| `omnilingual-1b` | Omnilingual 1B | ~750 MB | 1600, incl. Armenian | ~2.4 GB | 3.7× |
-| `whisper-turbo` | Whisper Turbo | ~540 MB | any | ~2.5 GB | 1.1× |
-| `whisper-large-v3` | Whisper Large V3 | ~1 GB | any | ~4.3 GB | 0.3× |
+| Id | Model | Download | Languages | RAM | CPU* | GPU* |
+|---|---|---|---|---|---|---|
+| `parakeet-ultra` (default) | Parakeet Ultra | ~640 MB, GPU build ~2.4 GB | 25 European | ~1.6 GB | 8.3× | 31.6× |
+| `parakeet-tdt-0.6b-v3` | Parakeet V3 | ~465 MB | 25 European | ~1.5 GB | 8.5× | — |
+| `gigaam-v3-ru` | GigaAM V3 RU | ~160 MB | Russian only | ~1.2 GB | 5.5×† | — |
+| `omnilingual-1b` | Omnilingual 1B | ~750 MB | 1600, incl. Armenian | ~2.4 GB | 8.2× | — |
+| `qwen3-asr-0.6b` | Qwen3-ASR 0.6B (experimental) | ~840 MB | 52 | ~2.1 GB | 3.0× | — |
+| `whisper-turbo` | Whisper Turbo | ~540 MB | any | ~2.5 GB | 3.2× | — |
+| `whisper-large-v3` | Whisper Large V3 | ~1 GB | any | ~4.3 GB | 0.3×† | — |
 
-\* Times faster than real time on an i7-13700HX CPU with another process holding 12 cores, so a loaded machine; expect about three times more when it is idle. RAM is the peak on a 38-second recording.
+\* Times faster than real time over 24 dictation-length clips (414 s), cut into phrases as in a dictation: an idle i7-13700HX with 12 threads, and an RTX 4060 Laptop for the GPU build. † Not measured again: whole clips on the CPU while another process held 12 cores. RAM is the peak on a 38-second recording (Qwen3-ASR: 60 seconds).
+
+On the 6 clips with a reference text (Russian with Jira terms, switches between Russian and English) Parakeet Ultra made the fewest word errors: 20.5%, against 24.4% for Parakeet V3 and Omnilingual, 28.2% for Whisper Turbo and 30.8% for Qwen3-ASR. With a Jira vocabulary it made 10.3%.
 
 A model loads when you press the hotkey and leaves memory after 5 minutes idle, or after 1 minute behind a fullscreen game or when RAM is over 85% full. `Logs\voicely.log` records each unload.
 

@@ -49,7 +49,7 @@ CATALOG = {
             "joiner.int8.onnx": "8a71aaccfdba3d451775507a889afd2257d2e754463fd81095a8c8f290f924c2",
             "tokens.txt": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
         },
-        # On CUDA: the sherpa-onnx author's fp32 export, 16x faster on an RTX 4060 than int8 on the CPU.
+        # On CUDA: the sherpa-onnx author's fp32 export, ~4x faster on an RTX 4060 than the int8 build on the CPU.
         "gpu": {
             "dir": "sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra", "size": "~2.4 GB",
             "base": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra/resolve/498006306bf134c16efde32386d42a9ee96005c9/",
