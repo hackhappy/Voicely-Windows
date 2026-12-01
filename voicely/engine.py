@@ -13,6 +13,7 @@ import sys
 import tarfile
 import threading
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 
@@ -365,6 +366,9 @@ class Dictation:
                 try:
                     self.segments += self.engine.decode(*item)
                 except Exception as e:
+                    # The traceback's frames hold the recognizer: kept, they would pin the model (and its
+                    # VRAM) past the idle unload. Clearing them keeps the file and line numbers for the log.
+                    traceback.clear_frames(e.__traceback__)
                     self.error = e
 
     def finish(self):
@@ -378,7 +382,8 @@ class Dictation:
         self.queue.put(None)
         self.worker.join()
         if self.error:
-            raise self.error
+            error, self.error = self.error, None
+            raise error
         return sorted(self.segments, key=lambda s: s["start"])
 
 
@@ -454,6 +459,12 @@ def _hotwords(model_id, path):
     }
 
 
+def _cpu_files(model_id):
+    """The build to run on the CPU when CUDA fails: int8 if downloaded, else the GPU build. Never a download."""
+    model = CATALOG[model_id]
+    return model if (MODELS / model["dir"]).exists() else variant(model_id, "cuda")
+
+
 def _create(sherpa_onnx, model_id, provider, files=None):
     """The recognizer for one catalogue entry on "cpu" or "cuda", from `files` (a variant; default: its own)."""
     model, files = CATALOG[model_id], files or variant(model_id, provider)
@@ -495,6 +506,7 @@ class Engine:
     def __init__(self):
         self._lock = threading.Lock()
         self._asr = self._loaded = self._diarizer = self._watcher = None
+        self._cpu_asr = None  # stands in for the GPU model on a phrase CUDA failed on
         self.provider = None  # where the loaded model runs: "cpu" or "cuda"
         self._terms = []  # the vocabulary the loaded model was built with
         self.model_id = None  # None follows the selection in config.json; `--model` pins it
@@ -508,7 +520,7 @@ class Engine:
         """Both builds of the model: int8 and, if downloaded, the GPU one."""
         with self._lock:
             if self._loaded == model_id:
-                self._asr = None
+                self._asr = self._cpu_asr = None
             for files in (CATALOG[model_id], CATALOG[model_id].get("gpu")):
                 if files and (MODELS / files["dir"]).exists():
                     shutil.rmtree(MODELS / files["dir"])
@@ -535,8 +547,8 @@ class Engine:
         while True:
             time.sleep(WATCH_SECONDS)
             with self._lock:  # waits out a running transcription, which then counts as fresh use
-                if (self._asr or self._diarizer) and self._should_unload():
-                    self._asr = self._diarizer = None
+                if (self._asr or self._diarizer or self._cpu_asr) and self._should_unload():
+                    self._asr = self._diarizer = self._cpu_asr = None
                     logging.getLogger("voicely").info("model unloaded")
 
     def _recognizer(self):
@@ -546,7 +558,7 @@ class Engine:
         wanted = self.wanted
         terms = [t for t, _ in vocabulary()] if CATALOG[wanted].get("qwen3") else hotword_terms()
         if self._asr is None or self._loaded != wanted or self._terms != terms:  # an edited vocabulary reloads
-            self._asr = None  # free the old model first: never two in RAM
+            self._asr = self._cpu_asr = None  # free the old model first: never two in RAM
             ensure_models(wanted)
             import sherpa_onnx
 
@@ -560,10 +572,8 @@ class Engine:
             except Exception as e:
                 if provider == "cpu":
                     raise
-                # Whatever build is on disk, preferring int8: a broken CUDA setup must not trigger a download.
-                cpu = CATALOG[wanted] if (MODELS / CATALOG[wanted]["dir"]).exists() else variant(wanted, "cuda")
                 provider, note = "cpu", f"CUDA failed ({e}); using the CPU"
-                self._asr = _create(sherpa_onnx, wanted, provider, cpu)
+                self._asr = _create(sherpa_onnx, wanted, provider, _cpu_files(wanted))
             self._loaded, self._terms, self.provider = wanted, terms, provider
             logging.getLogger("voicely").info("%s loaded on %s in %.1f s%s", wanted, provider,
                                               time.monotonic() - started, f" ({note})" if note else "")
@@ -595,9 +605,25 @@ class Engine:
     def decode(self, offset, chunk):
         """One phrase -> its sentence segments, offset into the recording."""
         with self._lock:
-            segments = self._decode(self._recognizer(), offset, chunk)
+            segments = self._decode_safely(self._recognizer(), offset, chunk)
             self.last_used = time.monotonic()
             return segments
+
+    def _decode_safely(self, asr, offset, chunk):
+        """A phrase that fails on CUDA is decoded again on the CPU; the next one tries the GPU again.
+        Seen once: CUBLAS_STATUS_INVALID_VALUE on Parakeet Ultra's first MatMul, not reproducible."""
+        try:
+            return self._decode(asr, offset, chunk)
+        except RuntimeError as e:
+            if self.provider != "cuda":
+                raise
+            logging.getLogger("voicely").warning("CUDA failed on a phrase, decoded on the CPU: %s",
+                                                 str(e).split(" ; ")[0])
+            if self._cpu_asr is None:
+                import sherpa_onnx
+
+                self._cpu_asr = _create(sherpa_onnx, self._loaded, "cpu", _cpu_files(self._loaded))
+            return self._decode(self._cpu_asr, offset, chunk)
 
     def _decode(self, asr, offset, chunk):
         stream = asr.create_stream()
@@ -626,7 +652,7 @@ class Engine:
             asr = self._recognizer()
             segments = []
             for offset, chunk in self._chunks(samples):
-                segments += self._decode(asr, offset, chunk)
+                segments += self._decode_safely(asr, offset, chunk)
             self.last_used = time.monotonic()
             return segments
 

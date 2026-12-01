@@ -1,8 +1,10 @@
 """Phrase-by-phrase transcription: every dictation is cut at pauses, phrases decode while you speak.
 Run: python tests/test_dictation.py"""
+import gc
 import os
 import tempfile
 import threading
+import weakref
 
 import numpy as np
 
@@ -117,6 +119,35 @@ e._decode(asr, 0.0, np.zeros(int(4.3 * SR), np.float32))
 e.provider = "cpu"
 e._decode(asr, 0.0, np.zeros(int(4.3 * SR), np.float32))
 assert asr.lengths == [int(4.3 * SR) + SR // 2] * 2
+
+# A failed dictation must not keep the model alive: its error's traceback held the decoder's frame, and
+# with it the recognizer, so the idle unload freed nothing and 3.4 GB stayed in VRAM.
+class Model:
+    pass
+
+
+class LeakyEngine(engine.Engine):
+    def __init__(self):
+        super().__init__()
+        self.model = Model()
+
+    def decode(self, offset, chunk):
+        model = self.model  # noqa: F841  (a decoding frame holds the recognizer, as Engine._decode does)
+        raise RuntimeError("CUBLAS failure 7")
+
+
+gc.disable()  # a quiet tray process: the cyclic collector may not run for a long time
+e = LeakyEngine()
+model_ref = weakref.ref(e.model)
+d = engine.Dictation(e)
+d.accept(np.concatenate([speech, pause]))
+try:
+    d.finish()
+except RuntimeError:
+    pass
+e.model = None  # what the idle watcher does
+assert model_ref() is None, "a failed dictation kept the model alive"
+gc.enable()
 
 # A failing decoder surfaces at finish, where the app keeps the audio and reports it.
 d = engine.Dictation(FakeEngine(fail=True))
