@@ -1,5 +1,6 @@
 """On-device speech engine: a choice of speech models + pyannote/WeSpeaker diarization via sherpa-onnx."""
 import ctypes
+import functools
 import hashlib
 import json
 import logging
@@ -147,8 +148,9 @@ def pick_provider(setting, cuda_build, cuda_error):
     return "cuda", ""
 
 
+@functools.cache
 def cuda_build():
-    """The installed sherpa-onnx is the +cuda12.cudnn9 wheel."""
+    """The installed sherpa-onnx is the +cuda12.cudnn9 wheel (asked on every tray menu redraw, so cached)."""
     from importlib.metadata import version
 
     return "+cuda" in version("sherpa-onnx")
@@ -637,25 +639,33 @@ class Engine:
 
                 setting = provider_setting()
                 provider, _ = pick_provider(setting, cuda_build(), setting != "cpu" and cuda_build() and cuda_error())
-                config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
-                    segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
-                        pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
-                            model=str(SEGMENTATION / "model.onnx")
-                        ),
-                        num_threads=THREADS, provider=provider,
-                    ),
-                    embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                        model=str(EMBEDDING), num_threads=THREADS, provider=provider),
-                    clustering=sherpa_onnx.FastClusteringConfig(num_clusters=-1, threshold=0.5),
-                    min_duration_on=0.3,
-                    min_duration_off=0.5,
-                )
-                if not config.validate():
-                    raise RuntimeError("diarization models are incomplete")
-                self._diarizer = sherpa_onnx.OfflineSpeakerDiarization(config)
+                try:
+                    self._diarizer = _diarizer(sherpa_onnx, provider)
+                except Exception as e:  # a call transcript must not fail on a CUDA problem
+                    if provider == "cpu":
+                        raise
+                    logging.getLogger("voicely").warning("diarization: CUDA failed (%s); using the CPU", e)
+                    self._diarizer = _diarizer(sherpa_onnx, "cpu")
             result = self._diarizer.process(np.asarray(samples, np.float32)).sort_by_start_time()
             self.last_used = time.monotonic()
             return [(s.start, s.end, s.speaker) for s in result]
+
+
+def _diarizer(sherpa_onnx, provider):
+    """pyannote segmentation 3.0 + WeSpeaker embeddings (both fp32, so CUDA pays off) on "cpu" or "cuda"."""
+    config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
+        segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
+            pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(SEGMENTATION / "model.onnx")),
+            num_threads=THREADS, provider=provider,
+        ),
+        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(EMBEDDING), num_threads=THREADS, provider=provider),
+        clustering=sherpa_onnx.FastClusteringConfig(num_clusters=-1, threshold=0.5),
+        min_duration_on=0.3,
+        min_duration_off=0.5,
+    )
+    if not config.validate():
+        raise RuntimeError("diarization models are incomplete")
+    return sherpa_onnx.OfflineSpeakerDiarization(config)
 
 
 def sentences(tokens, times, offset, chunk_end):

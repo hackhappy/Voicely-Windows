@@ -56,6 +56,10 @@ def compare_clips(clips, models=None, progress=log):
 def cmd_compare(a):
     from . import compare
 
+    models = a.models.split(",") if a.models else None
+    unknown = [m for m in models or [] if m not in engine.CATALOG]
+    if unknown:
+        sys.exit(f"Unknown model: {', '.join(unknown)}. `voicely models` lists them.")
     files = []
     for p in map(Path, a.paths):
         files += sorted(f for f in p.iterdir() if f.suffix.lower() in AUDIO_SUFFIXES) if p.is_dir() else [p]
@@ -65,7 +69,7 @@ def cmd_compare(a):
         clips.append(compare.Clip(f.name, engine.load_audio(f), ref.read_text("utf-8").strip() if ref.exists() else None))
     if not clips:
         sys.exit("No audio files to compare.")
-    report, path = compare_clips(clips, a.models.split(",") if a.models else None)
+    report, path = compare_clips(clips, models)
     print(report)
     log(f"Saved {path}")
 

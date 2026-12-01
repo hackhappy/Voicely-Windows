@@ -44,7 +44,10 @@ script.write_text(SAY, "utf-8-sig")
 gap, parts = np.zeros(int(0.6 * engine.SR), np.float32), []
 for i, (voice, text) in enumerate(PHRASES):
     wav = tmp / f"{i}.wav"
-    r = subprocess.run(["pwsh", "-NoProfile", "-File", str(script), str(wav), voice, text], capture_output=True)
+    try:
+        r = subprocess.run(["pwsh", "-NoProfile", "-File", str(script), str(wav), voice, text], capture_output=True)
+    except FileNotFoundError:
+        skip("PowerShell 7 (pwsh) not installed")
     if r.returncode or not wav.exists():
         skip(f"Windows voice {voice} unavailable")
     parts += [sf.read(wav, dtype="float32")[0], gap]
