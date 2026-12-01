@@ -47,6 +47,19 @@ CATALOG = {
             "joiner.int8.onnx": "8a71aaccfdba3d451775507a889afd2257d2e754463fd81095a8c8f290f924c2",
             "tokens.txt": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
         },
+        # On CUDA: the sherpa-onnx author's fp32 export, 16x faster on an RTX 4060 than int8 on the CPU.
+        "gpu": {
+            "dir": "sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra", "size": "~2.4 GB",
+            "base": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-ultra/resolve/498006306bf134c16efde32386d42a9ee96005c9/",
+            "encoder": "encoder.onnx", "decoder": "decoder.onnx", "joiner": "joiner.onnx",
+            "files": {
+                "encoder.onnx": "609ff3ce430c94f7404e31ef6f6c0704fc190c03af1542fc53121332c05b3ae2",
+                "encoder.weights": "1209bc92c87a2f596767ae080aec04702d94a2a41eaba4cee5a89f69a9c22c12",
+                "decoder.onnx": "b35bd094acefa4071a1eabe8680977429c30e9bfe4b3feb064a1fa880413852c",
+                "joiner.onnx": "bc237a184a0cb925cf34e4e6b8f50dbe186c72a2fdf66d0b2ff7f72221ddcbce",
+                "tokens.txt": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+            },
+        },
     },
     "parakeet-tdt-0.6b-v3": {
         "name": "Parakeet V3", "size": "~465 MB", "hint": "Fast, 25 European languages",
@@ -179,8 +192,26 @@ def _probe_cuda():
     return None
 
 
-def model_dir(model_id):
-    return MODELS / CATALOG[model_id]["dir"]
+def gpu_usable():
+    """CUDA is selected (or auto), this is the CUDA build, and the GPU with its DLLs is there."""
+    setting = provider_setting()
+    return setting != "cpu" and cuda_build() and not cuda_error()
+
+
+def variant(model_id, provider=None):
+    """The catalogue entry whose files run: a model's fp32 "gpu" build on CUDA, else its int8 build."""
+    model = CATALOG[model_id]
+    if "gpu" in model and (provider or ("cuda" if gpu_usable() else "cpu")) == "cuda":
+        return model["gpu"]
+    return model
+
+
+def download_size(model_id):
+    return variant(model_id)["size"]
+
+
+def model_dir(model_id, provider=None):
+    return MODELS / variant(model_id, provider)["dir"]
 
 
 def model_ready(model_id):
@@ -243,7 +274,7 @@ def ensure_models(model_id=None, progress=log):
             _install(target, url, progress)
     model_id = model_id or selected_model()
     if not model_ready(model_id):
-        model = CATALOG[model_id]
+        model = variant(model_id)
         if "files" in model:
             _install_files(model_dir(model_id), model["base"], model["files"], progress)
         else:
@@ -378,9 +409,10 @@ def _hotwords(model_id, path):
     }
 
 
-def _create(sherpa_onnx, model_id, provider):
-    """The recognizer for one catalogue entry on "cpu" or "cuda"."""
-    path, model = model_dir(model_id), CATALOG[model_id]
+def _create(sherpa_onnx, model_id, provider, files=None):
+    """The recognizer for one catalogue entry on "cpu" or "cuda", from `files` (a variant; default: its own)."""
+    model, files = CATALOG[model_id], files or variant(model_id, provider)
+    path = MODELS / files["dir"]
     common = {"num_threads": THREADS, "provider": provider}
     if model.get("whisper"):
         prefix = model["whisper"]
@@ -396,9 +428,9 @@ def _create(sherpa_onnx, model_id, provider):
             model=str(path / "model.int8.onnx"), tokens=str(path / "tokens.txt"), **common,
         )
     return sherpa_onnx.OfflineRecognizer.from_transducer(
-        encoder=str(path / "encoder.int8.onnx"),
-        decoder=str(path / model.get("decoder", "decoder.int8.onnx")),
-        joiner=str(path / model.get("joiner", "joiner.int8.onnx")),
+        encoder=str(path / files.get("encoder", "encoder.int8.onnx")),
+        decoder=str(path / files.get("decoder", "decoder.int8.onnx")),
+        joiner=str(path / files.get("joiner", "joiner.int8.onnx")),
         tokens=str(path / "tokens.txt"),
         model_type="nemo_transducer",
         **common,
@@ -422,10 +454,13 @@ class Engine:
         return self.model_id or selected_model()
 
     def delete(self, model_id):
+        """Both builds of the model: int8 and, if downloaded, the GPU one."""
         with self._lock:
             if self._loaded == model_id:
                 self._asr = None
-            shutil.rmtree(model_dir(model_id))
+            for files in (CATALOG[model_id], CATALOG[model_id].get("gpu")):
+                if files and (MODELS / files["dir"]).exists():
+                    shutil.rmtree(MODELS / files["dir"])
 
     def load(self):
         with self._lock:
@@ -438,8 +473,8 @@ class Engine:
     def runtime(self):
         from importlib.metadata import version
 
-        where = f"CUDA ({_cuda.get('device', 'GPU')})" if self.provider == "cuda" else f"CPU, {THREADS} threads"
-        return f"Runtime: sherpa-onnx {version('sherpa-onnx')}, {where}"
+        gpu = f"GPU: {_cuda['device']}, " if _cuda.get("device") and not _cuda.get("error") else ""
+        return f"Runtime: sherpa-onnx {version('sherpa-onnx')}, {gpu}CPU: {THREADS} threads"
 
     def _should_unload(self):
         idle = time.monotonic() - self.last_used
@@ -465,14 +500,18 @@ class Engine:
 
             setting = provider_setting()
             provider, note = pick_provider(setting, cuda_build(), setting != "cpu" and cuda_build() and cuda_error())
+            if provider == "cuda" and "gpu" not in CATALOG[wanted]:
+                provider = "cpu"  # measured: int8 models run no faster on the GPU than on the CPU
             started = time.monotonic()
             try:
                 self._asr = _create(sherpa_onnx, wanted, provider)
             except Exception as e:
                 if provider == "cpu":
                     raise
+                # Whatever build is on disk, preferring int8: a broken CUDA setup must not trigger a download.
+                cpu = CATALOG[wanted] if (MODELS / CATALOG[wanted]["dir"]).exists() else variant(wanted, "cuda")
                 provider, note = "cpu", f"CUDA failed ({e}); using the CPU"
-                self._asr = _create(sherpa_onnx, wanted, provider)
+                self._asr = _create(sherpa_onnx, wanted, provider, cpu)
             self._loaded, self._terms, self.provider = wanted, terms, provider
             logging.getLogger("voicely").info("%s loaded on %s in %.1f s%s", wanted, provider,
                                               time.monotonic() - started, f" ({note})" if note else "")
@@ -508,11 +547,12 @@ class Engine:
             self.last_used = time.monotonic()
             return segments
 
-    @staticmethod
-    def _decode(asr, offset, chunk):
+    def _decode(self, asr, offset, chunk):
         stream = asr.create_stream()
-        # Trailing silence lets the transducer flush the last word.
-        stream.accept_waveform(SR, np.concatenate([chunk, np.zeros(SR // 2, np.float32)]))
+        tail = SR // 2  # trailing silence lets the transducer flush the last word
+        if self.provider == "cuda":  # whole seconds: cuDNN tunes kernels per input length, ~0.3 s each new one
+            tail += -(len(chunk) + tail) % SR
+        stream.accept_waveform(SR, np.concatenate([chunk, np.zeros(tail, np.float32)]))
         asr.decode_stream(stream)
         r = stream.result
         end = offset + len(chunk) / SR

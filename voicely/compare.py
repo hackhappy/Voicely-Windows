@@ -26,6 +26,7 @@ class Clip:
 @dataclass
 class Result:
     model: str
+    device: str | None = None  # where it really ran: "cpu" or "cuda"
     load: float | None = None  # None: it was already in memory
     seconds: list = field(default_factory=list)
     texts: list = field(default_factory=list)
@@ -121,6 +122,7 @@ def run(engine, model_ids, clips, clock=time.perf_counter, progress=lambda _: No
                     t = clock()
                     engine.load()
                     r.load = round(clock() - t, 3)
+                r.device = engine.provider
                 for clip in clips:
                     t = clock()
                     segments = engine.transcribe(clip.samples)
@@ -156,15 +158,16 @@ def render(results, clips, names, current=None, header=""):
     if header:
         lines += [header, ""]
     lines += [f"{len(clips)} clip(s), {total:.1f} s of audio. Speed is how many times faster than real time.", "",
-              "| Model | Load, s | Transcribe, s | Speed | WER | CER |", "|---|---|---|---|---|---|"]
+              "| Model | Device | Load, s | Transcribe, s | Speed | WER | CER |", "|---|---|---|---|---|---|---|"]
     for r in results:
         name = names.get(r.model, r.model) + (" (current)" if r.model == current else "")
         if r.error:
-            lines.append(f"| {name} | failed: {_cell(r.error)} | | | | |")
+            lines.append(f"| {name} | failed: {_cell(r.error)} | | | | | |")
         else:
             load = "—" if r.load is None else f"{r.load:.1f}"
             speed = "—" if r.speed is None else f"{r.speed:.1f}×"
-            lines.append(f"| {name} | {load} | {sum(r.seconds):.1f} | {speed} | {_pct(r.wer)} | {_pct(r.cer)} |")
+            lines.append(f"| {name} | {r.device or '—'} | {load} | {sum(r.seconds):.1f} | {speed} | {_pct(r.wer)} | "
+                         f"{_pct(r.cer)} |")
     ok = [r for r in results if not r.error]
     for i, clip in enumerate(clips):
         lines += ["", f"## {clip.name} · {clip.duration:.1f} s", ""]

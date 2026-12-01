@@ -120,7 +120,7 @@ def cmd_models(a):
     current = engine.selected_model()
     for model_id, m in engine.CATALOG.items():
         mark, state = "*" if model_id == current else " ", "downloaded" if engine.model_ready(model_id) else ""
-        print(f"{mark} {model_id:22} {m['name']:17} {m['size']:8} {state:11} {m['hint']}")
+        print(f"{mark} {model_id:22} {m['name']:17} {engine.download_size(model_id):8} {state:11} {m['hint']}")
 
 
 def cmd_connect(a):

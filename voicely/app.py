@@ -666,7 +666,7 @@ class App:
         if self.download_status:
             return self.notify("Another model is still downloading…")
         m = engine.CATALOG[model_id]
-        if self.ask(f"Download {m['name']} ({m['size']})? Everything then runs offline."):
+        if self.ask(f"Download {m['name']} ({engine.download_size(model_id)})? Everything then runs offline."):
             self.download_status = f"Downloading {m['name']}…"
             self.refresh()
             threading.Thread(target=self._download, args=(model_id,), daemon=True).start()
@@ -790,7 +790,7 @@ class App:
 
         def model_item(model_id):
             m = engine.CATALOG[model_id]
-            return M(lambda _: f"{m['name']} · {m['size']} · {m['hint']}" + ("  [downloaded]" if engine.model_ready(model_id) else ""),
+            return M(lambda _: f"{m['name']} · {engine.download_size(model_id)} · {m['hint']}" + ("  [downloaded]" if engine.model_ready(model_id) else ""),
                      lambda: self.ui(self.pick_model, model_id), checked=lambda _: self.cfg["model"] == model_id, radio=True)
 
         def delete_item(model_id):

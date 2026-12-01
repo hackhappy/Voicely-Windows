@@ -91,6 +91,32 @@ d.accept(speech)
 segments = d.finish()
 assert [s["text"] for s in segments] == ["phrase1", "phrase2"] and e.decoded == [(0.8, 1.4), (2.8, 1.2)]
 
+# On CUDA every phrase is padded to whole seconds: recurring lengths let cuDNN reuse its tuned kernels.
+class Stream:
+    def __init__(self, asr):
+        self.asr, self.result = asr, type("R", (), {"timestamps": [], "text": "x", "tokens": []})()
+
+    def accept_waveform(self, sr, x):
+        self.asr.lengths.append(len(x))
+
+
+class Asr:
+    lengths = []
+
+    def create_stream(self):
+        return Stream(self)
+
+    def decode_stream(self, s):
+        pass
+
+
+e, asr = engine.Engine(), Asr()
+e.provider = "cuda"
+e._decode(asr, 0.0, np.zeros(int(4.3 * SR), np.float32))
+e.provider = "cpu"
+e._decode(asr, 0.0, np.zeros(int(4.3 * SR), np.float32))
+assert asr.lengths == [5 * SR, int(4.3 * SR) + SR // 2]  # the CPU keeps the plain half second of tail
+
 # A failing decoder surfaces at finish, where the app keeps the audio and reports it.
 d = engine.Dictation(FakeEngine(fail=True))
 d.accept(np.concatenate([speech, pause]))

@@ -24,7 +24,7 @@ assert compare.differing(["same", "Same."]) == [[], []]
 class FakeEngine:
     """Speaks the Engine interface the comparison uses; the clock advances by fixed steps."""
     def __init__(self, now):
-        self.model_id, self.loaded, self.now = "b", "b", now
+        self.model_id, self.loaded, self.now, self.provider = "b", "b", now, "cpu"
         self.texts = {"a": "привет мир", "b": "привет мор", "broken": None}
 
     def is_loaded(self, model_id):
@@ -33,6 +33,7 @@ class FakeEngine:
     def load(self):
         self.now[0] += 2.0
         self.loaded = self.model_id
+        self.provider = "cuda" if self.model_id == "a" else "cpu"
 
     def transcribe(self, samples):
         self.now[0] += len(samples) / 16000 / 10  # ten times faster than real time
@@ -57,7 +58,9 @@ assert broken.error == "model file is corrupt" and broken.texts == []
 report = compare.render(results, clips, {"a": "Model A", "b": "Model B", "broken": "Broken"}, current="b",
                         header="Provider: cpu")
 assert "Provider: cpu" in report
-assert "| Model B (current) | — | 0.3 | 10.0× | 50.0% |" in report
+assert a.device == "cuda" and b.device == "cpu"  # where each model really ran
+assert "| Model B (current) | cpu | — | 0.3 | 10.0× | 50.0% |" in report
+assert "| Model A | cuda | 2.0 |" in report
 assert "| Broken | failed: model file is corrupt |" in report
 assert "## one.wav · 2.0 s" in report and "Reference: привет мир" in report
 assert "привет **мор**" in report and "привет **мир**" in report  # each side's differing word in bold
