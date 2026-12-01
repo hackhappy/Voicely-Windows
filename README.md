@@ -66,13 +66,27 @@ The rewrite applies to every model's text: whole words, any case. Find the missp
 
 Tray → Model → **Compare Models on Last Dictation…** runs your last dictation through every downloaded model, the way a dictation is transcribed, and opens a report: load time, transcription time, speed, the device each model ran on, and every model's text with the words the others heard differently in bold. The audio stays in memory only. For files: `voicely compare <files or folders> [--models id,id]`; a `.txt` with the same name as an audio file is its reference, and the report adds word and character error rates. Reports go to `Documents\Voicely\comparisons`.
 
+## Evals
+
+`voicely eval [--models id,id] [--clips <folder>]` runs fixed dictation cases through every downloaded model and saves a report to `Documents\Voicely\evals`: which checks pass, WER, how many English terms came out in Latin letters, and speed. The cases are in [`voicely/eval_cases.json`](voicely/eval_cases.json); spoken ones are synthesized once with the Windows voices (Irina, Pavel, David, Zira) and cached in `~\.voicely\evals`.
+
+| Group | Cases | Passes when |
+|---|---|---|
+| Russian + Jira terms | ticket, backlog, PR, daily, staging, epic | WER under 60–70%; English terms in Latin letters are counted |
+| Language switch | RU→EN→RU, EN→RU, RU→EN | every sentence is there, in its language |
+| Plain speech | Russian, English | WER under 25% / 20% |
+| Long dictation | six sentences, over 25 s | no sentence lost, WER under 30% |
+| Edge cases | one word, silence, quiet noise | the word is there; silence and noise give no text |
+
+The Windows voices are not yours: add your own recordings with `--clips` (a `.txt` with the same name is the reference) to score the models on your voice. Armenian has no Windows voice, so it needs your clips too.
+
 ## Settings
 
-`~\.voicely\config.json`, besides what the tray menu sets:
+Tray → **Device**: Auto (the GPU when installed with `-Cuda` and a GPU is present), GPU or CPU; the label shows where the loaded model really runs. Tray → **Open Logs** opens `~\.voicely\Logs`. `~\.voicely\config.json`, besides what the tray menu sets:
 
 | Key | Values |
 |---|---|
-| `provider` | `auto` (default: CUDA when installed with `-Cuda` and a GPU is present), `cuda`, `cpu` |
+| `provider` | `auto` (default), `cuda` (or `gpu`), `cpu`: the same as tray → Device |
 | `hotwords` | `false` (default), `true`: beam-search hotwords from `vocabulary.txt` for Parakeet |
 
 ## Where things are
@@ -80,7 +94,7 @@ Tray → Model → **Compare Models on Last Dictation…** runs your last dictat
 | What | Where |
 |---|---|
 | Transcripts | `Documents\Voicely\{dictations,calls,files}` |
-| Model comparisons | `Documents\Voicely\comparisons` |
+| Model comparisons, evals | `Documents\Voicely\comparisons`, `Documents\Voicely\evals` |
 | Models, settings, logs | `~\.voicely\` (`config.json`, `vocabulary.txt`, `Logs\voicely.log`, `Logs\insertion.jsonl`) |
 | Failed dictation audio | `~\.voicely\failed-dictations\` |
 
@@ -93,6 +107,7 @@ voicely transcribe <file> [--model <id>] [--diarize] [--format md|txt|jsonl] [--
 voicely models
 voicely download [<id>]
 voicely compare <files or folders> [--models <id>,<id>]
+voicely eval [--models <id>,<id>] [--clips <folder>]
 voicely list [dictations|calls|files] [--json]
 voicely show <id|last|last-call|last-file|last-dictation>
 voicely status | mcp | connect [claude|codex|cursor]

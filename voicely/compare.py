@@ -8,8 +8,10 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 
 SR = 16000
+AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".mp4", ".mov", ".mkv", ".webm", ".ogg", ".opus", ".flac", ".aac", ".wma"}
 
 
 @dataclass
@@ -21,6 +23,20 @@ class Clip:
     @property
     def duration(self):
         return len(self.samples) / SR
+
+
+def clips_from(paths):
+    """Audio files, or folders of them, as clips; a .txt with the same name is the reference text."""
+    from .engine import load_audio
+
+    files = []
+    for p in map(Path, paths):
+        files += sorted(f for f in p.iterdir() if f.suffix.lower() in AUDIO_SUFFIXES) if p.is_dir() else [p]
+    clips = []
+    for f in files:
+        ref = f.with_suffix(".txt")
+        clips.append(Clip(f.name, load_audio(f), ref.read_text("utf-8").strip() if ref.exists() else None))
+    return clips
 
 
 @dataclass

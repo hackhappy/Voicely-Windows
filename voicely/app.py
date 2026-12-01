@@ -31,6 +31,16 @@ LOGS = engine.HOME / "Logs"
 DEFAULTS = {"hotkey": "alt+space", "output": "cursor"}
 HOTKEY_PRESETS = [("Alt+Space (default)", "alt+space"), ("Ctrl+Space", "ctrl+space")]
 OUTPUTS = {"cursor": "Insert at Cursor", "clipboard": "Copy to Clipboard"}
+# config.json "provider": where the speech model runs.
+DEVICES = {"auto": "Auto (GPU when available)", "cuda": "GPU (CUDA)", "cpu": "CPU"}
+DEVICE_SHORT = {"auto": "Auto", "cuda": "GPU", "cpu": "CPU"}
+
+
+def gpu_unavailable():
+    """Why the GPU can't be picked, or "" when it can."""
+    if not engine.cuda_build():
+        return "reinstall with install.ps1 -Cuda"
+    return engine.cuda_error() or ""
 # Apps that take typed text better than a paste.
 TERMINALS = {"windowsterminal.exe", "openconsole.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
              "mintty.exe", "wezterm-gui.exe", "alacritty.exe", "putty.exe", "kitty.exe", "tabby.exe"}
@@ -675,6 +685,11 @@ class App:
         self.cfg["model"] = model_id
         self.save_config()
 
+    def set_provider(self, key):
+        """The next dictation loads the model on this device; a missing GPU build is offered for download then."""
+        self.cfg["provider"] = key
+        self.save_config()
+
     def _download(self, model_id):
         name = engine.CATALOG[model_id]["name"]
 
@@ -798,6 +813,19 @@ class App:
             return M(f"{m['name']} · {m['size']}", lambda: self.ui(self.delete_model, model_id),
                      visible=lambda _: engine.model_ready(model_id) and self.cfg["model"] != model_id)
 
+        def device_item(key):
+            def text(_):
+                why = gpu_unavailable() if key == "cuda" else ""
+                return DEVICES[key] + (f" — {why}" if why else "")
+            return M(text, lambda: self.ui(self.set_provider, key), checked=lambda _: engine.provider_setting() == key,
+                     radio=True, enabled=lambda _: key != "cuda" or not gpu_unavailable())
+
+        def device_text(_):
+            text = f"Device: {DEVICE_SHORT[engine.provider_setting()]}"
+            if _engine.is_loaded(_engine.wanted):  # where the loaded model really runs (Auto may mean CPU)
+                text += f" · running on {'GPU' if _engine.provider == 'cuda' else 'CPU'}"
+            return text
+
         menu = Menu(
             M(lambda _: f"{'Stop Dictation' if self.mic else 'Dictate'}  ({combo_label(self.cfg['hotkey'])})",
               lambda: self.ui(self.toggle_dictation)),
@@ -812,9 +840,11 @@ class App:
                 M("Compare Models on Last Dictation…", lambda: self.ui(self.compare_last),
                   enabled=lambda _: self.last_audio is not None and not (self.mic or self.transcribing)),
                 M("Delete Downloaded Model", Menu(*(delete_item(i) for i in engine.CATALOG))))),
+            M(device_text, Menu(*(device_item(k) for k in DEVICES))),
             M(lambda _: f"Output: {OUTPUTS[self.cfg['output']]}", Menu(*(output_item(k) for k in OUTPUTS))),
             Menu.SEPARATOR,
             M("Open Transcripts", lambda: (store.BASE.mkdir(parents=True, exist_ok=True), os.startfile(store.BASE))),
+            M("Open Logs", lambda: (LOGS.mkdir(parents=True, exist_ok=True), os.startfile(LOGS))),
             M("Microphone Permissions...", lambda: os.startfile("ms-settings:privacy-microphone")),
             Menu.SEPARATOR,
             M("About Voicely", lambda: self.ui(self.about)),

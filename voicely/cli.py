@@ -35,43 +35,54 @@ def model_name():
     return engine.CATALOG[_engine.wanted]["name"]
 
 
-AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".mp4", ".mov", ".mkv", ".webm", ".ogg", ".opus", ".flac", ".aac", ".wma"}
+def downloaded_models(models=None, progress=log):
+    """The models to compare: the given ones that are on disk, else every downloaded one, the current first."""
+    current = _engine.wanted
+    models = list(models or sorted((m for m in engine.CATALOG if engine.model_ready(m)), key=lambda m: m != current))
+    for m in [m for m in models if not engine.model_ready(m)]:
+        progress(f"{m}: not downloaded, skipped")
+        models.remove(m)
+    return models
 
 
 def compare_clips(clips, models=None, progress=log):
     """Downloaded models (the current one first) over the clips -> (markdown report, saved path)."""
     from . import compare
 
-    current = _engine.wanted
-    models = models or sorted((m for m in engine.CATALOG if engine.model_ready(m)), key=lambda m: m != current)
-    for m in [m for m in models if not engine.model_ready(m)]:
-        progress(f"{m}: not downloaded, skipped")
-        models.remove(m)
-    results = compare.run(_engine, models, clips, progress=progress)
+    results = compare.run(_engine, downloaded_models(models, progress), clips, progress=progress)
     names = {m: engine.CATALOG[m]["name"] for m in engine.CATALOG}
-    report = compare.render(results, clips, names, current=current, header=_engine.runtime())
+    report = compare.render(results, clips, names, current=_engine.wanted, header=_engine.runtime())
     return report, store.save_comparison(report)
+
+
+def model_list(arg):
+    models = arg.split(",") if arg else None
+    unknown = [m for m in models or [] if m not in engine.CATALOG]
+    if unknown:
+        sys.exit(f"Unknown model: {', '.join(unknown)}. `voicely models` lists them.")
+    return models
 
 
 def cmd_compare(a):
     from . import compare
 
-    models = a.models.split(",") if a.models else None
-    unknown = [m for m in models or [] if m not in engine.CATALOG]
-    if unknown:
-        sys.exit(f"Unknown model: {', '.join(unknown)}. `voicely models` lists them.")
-    files = []
-    for p in map(Path, a.paths):
-        files += sorted(f for f in p.iterdir() if f.suffix.lower() in AUDIO_SUFFIXES) if p.is_dir() else [p]
-    clips = []
-    for f in files:
-        ref = f.with_suffix(".txt")
-        clips.append(compare.Clip(f.name, engine.load_audio(f), ref.read_text("utf-8").strip() if ref.exists() else None))
+    models = model_list(a.models)
+    clips = compare.clips_from(a.paths)
     if not clips:
         sys.exit("No audio files to compare.")
     report, path = compare_clips(clips, models)
     print(report)
     log(f"Saved {path}")
+
+
+def cmd_eval(a):
+    from . import evals
+
+    models = downloaded_models(model_list(a.models))
+    clips = evals.own_clips(a.clips) if a.clips else []
+    report, failed = evals.run(_engine, models, clips=clips, progress=log)
+    print(report)
+    log(f"Saved {store.save_report('evals', report)}; {failed} failed check(s) across {len(models)} model(s)")
 
 
 def cmd_transcribe(a):
@@ -236,6 +247,10 @@ def main():
     cp.add_argument("paths", nargs="+", help="audio files or folders; a .txt with the same name is the reference text")
     cp.add_argument("--models", help="comma-separated ids (default: every downloaded model)")
     cp.set_defaults(fn=cmd_compare)
+    ev = sub.add_parser("eval", help="Run the built-in dictation cases (and your own clips) through the models")
+    ev.add_argument("--models", help="comma-separated ids (default: every downloaded model)")
+    ev.add_argument("--clips", help="a folder of your own recordings; a .txt with the same name is the reference")
+    ev.set_defaults(fn=cmd_eval)
     sub.add_parser("mcp", help="Run the stdio MCP server").set_defaults(fn=cmd_mcp)
     c = sub.add_parser("connect", help="Register the MCP server with installed agents (claude, codex, cursor)")
     c.add_argument("harness", nargs="?")

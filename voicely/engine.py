@@ -135,6 +135,7 @@ CUDA_DLLS = ("cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll", "cufft64
 def provider_setting():
     """config.json "provider": auto | cuda | cpu; VOICELY_PROVIDER overrides it for benchmarks."""
     value = str(os.environ.get("VOICELY_PROVIDER") or read_config().get("provider") or "auto").lower()
+    value = {"gpu": "cuda"}.get(value, value)
     return value if value in PROVIDERS else "auto"
 
 
@@ -509,6 +510,7 @@ class Engine:
         self._cpu_asr = None  # stands in for the GPU model on a phrase CUDA failed on
         self.provider = None  # where the loaded model runs: "cpu" or "cuda"
         self._terms = []  # the vocabulary the loaded model was built with
+        self._setting = None  # the device setting (auto | cuda | cpu) it was loaded under
         self.model_id = None  # None follows the selection in config.json; `--model` pins it
         self.last_used = time.monotonic()
 
@@ -555,14 +557,14 @@ class Engine:
         if self._watcher is None:
             self._watcher = threading.Thread(target=self._watch, daemon=True)
             self._watcher.start()
-        wanted = self.wanted
+        wanted, setting = self.wanted, provider_setting()
         terms = [t for t, _ in vocabulary()] if CATALOG[wanted].get("qwen3") else hotword_terms()
-        if self._asr is None or self._loaded != wanted or self._terms != terms:  # an edited vocabulary reloads
+        # Another model, another device in the tray, or an edited vocabulary: reload.
+        if self._asr is None or (self._loaded, self._setting, self._terms) != (wanted, setting, terms):
             self._asr = self._cpu_asr = None  # free the old model first: never two in RAM
             ensure_models(wanted)
             import sherpa_onnx
 
-            setting = provider_setting()
             provider, note = pick_provider(setting, cuda_build(), setting != "cpu" and cuda_build() and cuda_error())
             if provider == "cuda" and "gpu" not in CATALOG[wanted]:
                 provider = "cpu"  # measured: int8 models run no faster on the GPU than on the CPU
@@ -574,7 +576,7 @@ class Engine:
                     raise
                 provider, note = "cpu", f"CUDA failed ({e}); using the CPU"
                 self._asr = _create(sherpa_onnx, wanted, provider, _cpu_files(wanted))
-            self._loaded, self._terms, self.provider = wanted, terms, provider
+            self._loaded, self._setting, self._terms, self.provider = wanted, setting, terms, provider
             logging.getLogger("voicely").info("%s loaded on %s in %.1f s%s", wanted, provider,
                                               time.monotonic() - started, f" ({note})" if note else "")
             if note:

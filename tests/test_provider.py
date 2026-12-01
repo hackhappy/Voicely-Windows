@@ -27,6 +27,24 @@ try:
     assert engine.provider_setting() == "cpu"
     os.environ["VOICELY_PROVIDER"] = "cuda"  # the environment wins, for benchmarks
     assert engine.provider_setting() == "cuda"
+    os.environ["VOICELY_PROVIDER"] = "GPU"  # "gpu" is what people type
+    assert engine.provider_setting() == "cuda"
+    os.environ.pop("VOICELY_PROVIDER")
+
+    # Switching the device in the tray reloads the model on the next dictation.
+    built = []
+    engine.ensure_models = lambda *a, **k: None
+    engine.cuda_build = lambda: True
+    engine.cuda_error = lambda: None
+    engine._create = lambda sherpa, model_id, provider, files=None: built.append(provider) or object()
+    e = engine.Engine()
+    e.model_id = "parakeet-ultra"
+    engine.CONFIG.write_text(json.dumps({"provider": "cpu"}), "utf-8")
+    e.load()
+    e.load()  # same setting: no reload
+    engine.CONFIG.write_text(json.dumps({"provider": "auto"}), "utf-8")
+    e.load()
+    assert built == ["cpu", "cuda"] and e.provider == "cuda"
     print("ok")
 finally:
     os.environ.pop("VOICELY_PROVIDER", None)
