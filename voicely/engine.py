@@ -78,6 +78,11 @@ CATALOG = {
         "dir": "sherpa-onnx-omnilingual-asr-1600-languages-1B-ctc-v2-int8-2026-02-05", "omnilingual": True,
         "url": _REL + "asr-models/sherpa-onnx-omnilingual-asr-1600-languages-1B-ctc-v2-int8-2026-02-05.tar.bz2",
     },
+    "qwen3-asr-0.6b": {
+        "name": "Qwen3-ASR 0.6B", "size": "~840 MB", "hint": "Experimental: 52 languages, takes the vocabulary as context",
+        "dir": "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25", "qwen3": True,
+        "url": _REL + "asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2",
+    },
     "whisper-turbo": {
         "name": "Whisper Turbo", "size": "~540 MB", "hint": "Any language, slow on CPU, 2.5 GB RAM",
         "dir": "sherpa-onnx-whisper-turbo", "whisper": "turbo",
@@ -465,6 +470,12 @@ def _create(sherpa_onnx, model_id, provider, files=None):
         return sherpa_onnx.OfflineRecognizer.from_omnilingual_asr_ctc(
             model=str(path / "model.int8.onnx"), tokens=str(path / "tokens.txt"), **common,
         )
+    if model.get("qwen3"):  # an LLM decoder: the vocabulary goes in as context, no beam search involved
+        return sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
+            conv_frontend=str(path / "conv_frontend.onnx"), encoder=str(path / "encoder.int8.onnx"),
+            decoder=str(path / "decoder.int8.onnx"), tokenizer=str(path / "tokenizer"),
+            hotwords=",".join(term.replace(",", " ") for term, _ in vocabulary()), **common,
+        )
     return sherpa_onnx.OfflineRecognizer.from_transducer(
         encoder=str(path / files.get("encoder", "encoder.int8.onnx")),
         decoder=str(path / files.get("decoder", "decoder.int8.onnx")),
@@ -530,7 +541,8 @@ class Engine:
         if self._watcher is None:
             self._watcher = threading.Thread(target=self._watch, daemon=True)
             self._watcher.start()
-        wanted, terms = self.wanted, hotword_terms()
+        wanted = self.wanted
+        terms = [t for t, _ in vocabulary()] if CATALOG[wanted].get("qwen3") else hotword_terms()
         if self._asr is None or self._loaded != wanted or self._terms != terms:  # an edited vocabulary reloads
             self._asr = None  # free the old model first: never two in RAM
             ensure_models(wanted)

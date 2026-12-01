@@ -27,6 +27,11 @@ class FakeSherpa:
             cls.calls.append(("omnilingual", kw))
             return "asr"
 
+        @classmethod
+        def from_qwen3_asr(cls, **kw):
+            cls.calls.append(("qwen3", kw))
+            return "asr"
+
 
 try:
     # The file: "Term: aliases", comments and blanks skipped; a bare term has no aliases.
@@ -66,6 +71,14 @@ try:
 
     engine._create(FakeSherpa, "omnilingual-1b", "cpu")  # models without hotword support ignore it
     assert "hotwords_file" not in FakeSherpa.OfflineRecognizer.calls[-1][1]
+
+    # Qwen3-ASR takes the terms as context for its language model, always: no beam search to break.
+    engine.CONFIG.write_text("{}", "utf-8")
+    engine._create(FakeSherpa, "qwen3-asr-0.6b", "cpu")
+    kind, kw = FakeSherpa.OfflineRecognizer.calls[-1]
+    assert kind == "qwen3" and kw["hotwords"] == "Jira,story points,backlog,PR"
+    q = engine.model_dir("qwen3-asr-0.6b")
+    assert all(Path(kw[k]).parent == q for k in ("conv_frontend", "encoder", "decoder"))
     print("ok")
 finally:
     shutil.rmtree(home, ignore_errors=True)
