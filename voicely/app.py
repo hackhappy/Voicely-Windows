@@ -23,7 +23,7 @@ import win32con
 import win32gui
 
 from . import engine, store
-from .cli import _engine, model_name, transcribe_path
+from .cli import _engine, compare_clips, model_name, transcribe_path
 
 user32, kernel32, gdi32 = ctypes.windll.user32, ctypes.windll.kernel32, ctypes.windll.gdi32
 SR = engine.SR
@@ -31,6 +31,16 @@ LOGS = engine.HOME / "Logs"
 DEFAULTS = {"hotkey": "alt+space", "output": "cursor"}
 HOTKEY_PRESETS = [("Alt+Space (default)", "alt+space"), ("Ctrl+Space", "ctrl+space")]
 OUTPUTS = {"cursor": "Insert at Cursor", "clipboard": "Copy to Clipboard"}
+# config.json "provider": where the speech model runs.
+DEVICES = {"auto": "Auto (GPU; CPU while a game is fullscreen)", "cuda": "GPU (CUDA)", "cpu": "CPU"}
+DEVICE_SHORT = {"auto": "Auto", "cuda": "GPU", "cpu": "CPU"}
+
+
+def gpu_unavailable():
+    """Why the GPU can't be picked, or "" when it can."""
+    if not engine.cuda_build():
+        return "reinstall with install.ps1 -Cuda"
+    return engine.cuda_error() or ""
 # Apps that take typed text better than a paste.
 TERMINALS = {"windowsterminal.exe", "openconsole.exe", "conhost.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
              "mintty.exe", "wezterm-gui.exe", "alacritty.exe", "putty.exe", "kitty.exe", "tabby.exe"}
@@ -106,9 +116,9 @@ class Hotkey(threading.Thread):
 class Capture(threading.Thread):
     """Records one soundcard device in 50 ms blocks until stopped, into memory or a WAV file."""
 
-    def __init__(self, device, wav=None, on_level=None):
+    def __init__(self, device, wav=None, on_level=None, on_block=None):
         super().__init__(daemon=True)
-        self.device, self.wav, self.on_level = device, wav, on_level
+        self.device, self.wav, self.on_level, self.on_block = device, wav, on_level, on_block
         self.stop_flag, self.opened = threading.Event(), threading.Event()
         self.blocks, self.error = [], None
 
@@ -128,6 +138,8 @@ class Capture(threading.Thread):
                             self.blocks.append(block)
                         if self.on_level:
                             self.on_level(float(np.sqrt(np.mean(block ** 2))))
+                        if self.on_block:
+                            self.on_block(block)
             finally:
                 if sink:
                     sink.close()
@@ -480,9 +492,11 @@ class App:
         self.calls = queue.Queue()
         self.files = queue.Queue()
         self.mic = None  # Capture while dictating
+        self.dictation = None  # its phrase-by-phrase transcription
         self.transcribing = False
         self.call = None
         self.download_status = None  # what the Model menu shows while a download runs
+        self.last_audio = None  # the last dictation, in memory only, for Compare Models
         self.root = tk.Tk()
         self.root.withdraw()
         self.overlay = Overlay(self.root)
@@ -520,14 +534,22 @@ class App:
             return self.pick_model(self.cfg["model"])
         import soundcard as sc
 
-        cap = Capture(sc.default_microphone(), on_level=lambda v: self.ui(self.overlay.level, v))
+        try:  # phrases are transcribed while you speak; without it the whole recording waits for the stop
+            dictation = engine.Dictation(_engine)
+        except Exception:
+            log.exception("live transcription unavailable")
+            dictation = None
+        cap = Capture(sc.default_microphone(), on_level=lambda v: self.ui(self.overlay.level, v),
+                      on_block=dictation.accept if dictation else None)
         cap.start()
         cap.opened.wait(3)
         if cap.error or not cap.is_alive():
+            if dictation:
+                dictation.finish()  # nothing recorded: just ends its worker
             self.overlay.show("Microphone unavailable", "#ff9f0a", live=False, hide_after=3000)
             self.notify("Could not open the microphone. Check Settings › Privacy › Microphone.")
             return
-        self.mic = cap
+        self.mic, self.dictation = cap, dictation
         self.overlay.show("Listening")
         self.refresh()
         threading.Thread(target=_engine.load, daemon=True).start()  # the model loads while you speak
@@ -537,12 +559,16 @@ class App:
         self.transcribing = True
         self.overlay.show("Transcribing…", "#f2a900", live=False)
         self.refresh()
-        threading.Thread(target=self._finish_dictation, args=(cap,), daemon=True).start()
+        dictation, self.dictation = self.dictation, None
+        threading.Thread(target=self._finish_dictation, args=(cap, dictation), daemon=True).start()
 
-    def _finish_dictation(self, cap):
+    def _finish_dictation(self, cap, dictation):
         audio = cap.stop()
+        if len(audio) >= SR // 2:
+            self.last_audio = audio
         try:
-            text = " ".join(s["text"] for s in _engine.transcribe(audio)).strip()
+            segments = dictation.finish() if dictation else _engine.transcribe(audio)
+            text = " ".join(s["text"] for s in segments).strip()
         except Exception:
             log.exception("dictation transcription failed")
             kept = self._keep_audio(audio)
@@ -650,13 +676,18 @@ class App:
         if self.download_status:
             return self.notify("Another model is still downloading…")
         m = engine.CATALOG[model_id]
-        if self.ask(f"Download {m['name']} ({m['size']})? Everything then runs offline."):
+        if self.ask(f"Download {m['name']} ({engine.download_size(model_id)})? Everything then runs offline."):
             self.download_status = f"Downloading {m['name']}…"
             self.refresh()
             threading.Thread(target=self._download, args=(model_id,), daemon=True).start()
 
     def set_model(self, model_id):
         self.cfg["model"] = model_id
+        self.save_config()
+
+    def set_provider(self, key):
+        """The next dictation loads the model on this device; a missing GPU build is offered for download then."""
+        self.cfg["provider"] = key
         self.save_config()
 
     def _download(self, model_id):
@@ -676,6 +707,30 @@ class App:
             self.notify(f"Could not download {name}: {e}")
         self.download_status = None
         self.refresh()
+
+    def compare_last(self):
+        """Every downloaded model over the last dictation; dictation waits until the report is ready."""
+        if self.mic or self.transcribing or self.last_audio is None:
+            return
+        self.transcribing = True
+        self.refresh()
+        threading.Thread(target=self._compare, args=(self.last_audio,), daemon=True).start()
+
+    def _compare(self, audio):
+        from . import compare
+
+        try:
+            self.ui(self.overlay.show, "Comparing models…", "#0a84ff", False)
+            _, path = compare_clips([compare.Clip("Last dictation", audio)], progress=log.info)
+            self.ui(self.overlay.hide)
+            os.startfile(path)
+        except Exception as e:
+            log.exception("model comparison failed")
+            self.ui(self.overlay.hide)
+            self.notify(f"Model comparison failed: {e}")
+        finally:
+            self.transcribing = False
+            self.refresh()
 
     def delete_model(self, model_id):
         m = engine.CATALOG[model_id]
@@ -750,13 +805,28 @@ class App:
 
         def model_item(model_id):
             m = engine.CATALOG[model_id]
-            return M(lambda _: f"{m['name']} · {m['size']} · {m['hint']}" + ("  [downloaded]" if engine.model_ready(model_id) else ""),
+            return M(lambda _: f"{m['name']} · {engine.download_size(model_id)} · {m['hint']}" + ("  [downloaded]" if engine.model_ready(model_id) else ""),
                      lambda: self.ui(self.pick_model, model_id), checked=lambda _: self.cfg["model"] == model_id, radio=True)
 
         def delete_item(model_id):
             m = engine.CATALOG[model_id]
             return M(f"{m['name']} · {m['size']}", lambda: self.ui(self.delete_model, model_id),
                      visible=lambda _: engine.model_ready(model_id) and self.cfg["model"] != model_id)
+
+        def device_item(key):
+            def text(_):
+                why = gpu_unavailable() if key == "cuda" else ""
+                return DEVICES[key] + (f" — {why}" if why else "")
+            return M(text, lambda: self.ui(self.set_provider, key), checked=lambda _: engine.provider_setting() == key,
+                     radio=True, enabled=lambda _: key != "cuda" or not gpu_unavailable())
+
+        def device_text(_):
+            text = f"Device: {DEVICE_SHORT[engine.provider_setting()]}"
+            if _engine.is_loaded(_engine.wanted):  # where the loaded model really runs (Auto may mean CPU)
+                text += f" · running on {'GPU' if _engine.provider == 'cuda' else 'CPU'}"
+                if _engine.provider == "cpu" and _engine.gaming:
+                    text += " (fullscreen app)"
+            return text
 
         menu = Menu(
             M(lambda _: f"{'Stop Dictation' if self.mic else 'Dictate'}  ({combo_label(self.cfg['hotkey'])})",
@@ -769,10 +839,14 @@ class App:
                 M("Record Custom...", lambda: self.ui(self.record_hotkey)))),
             M(lambda _: self.download_status or f"Model: {engine.CATALOG[self.cfg['model']]['name']}", Menu(
                 *(model_item(i) for i in engine.CATALOG), Menu.SEPARATOR,
+                M("Compare Models on Last Dictation…", lambda: self.ui(self.compare_last),
+                  enabled=lambda _: self.last_audio is not None and not (self.mic or self.transcribing)),
                 M("Delete Downloaded Model", Menu(*(delete_item(i) for i in engine.CATALOG))))),
+            M(device_text, Menu(*(device_item(k) for k in DEVICES))),
             M(lambda _: f"Output: {OUTPUTS[self.cfg['output']]}", Menu(*(output_item(k) for k in OUTPUTS))),
             Menu.SEPARATOR,
             M("Open Transcripts", lambda: (store.BASE.mkdir(parents=True, exist_ok=True), os.startfile(store.BASE))),
+            M("Open Logs", lambda: (LOGS.mkdir(parents=True, exist_ok=True), os.startfile(LOGS))),
             M("Microphone Permissions...", lambda: os.startfile("ms-settings:privacy-microphone")),
             Menu.SEPARATOR,
             M("About Voicely", lambda: self.ui(self.about)),
