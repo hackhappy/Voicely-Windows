@@ -295,12 +295,33 @@ def ensure_models(model_id=None, progress=log):
             _install(model_dir(model_id), model["url"], progress)
 
 
-def system_busy():
-    """A fullscreen game or app is in front, or RAM is nearly full."""
+def covers(window, monitor):
+    """(left, top, right, bottom) rectangles: the window fills the whole monitor."""
+    return window[0] <= monitor[0] and window[1] <= monitor[1] and window[2] >= monitor[2] and window[3] >= monitor[3]
+
+
+def fullscreen_app():
+    """A game or another app fills the screen: Windows says so (exclusive fullscreen, presentation mode),
+    or the foreground window covers its whole monitor, which is all a borderless game shows."""
     state = ctypes.c_int()
     ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state))
-    # QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE
-    return state.value in (2, 3, 4) or win32api.GlobalMemoryStatusEx()["MemoryLoad"] >= RAM_BUSY_PERCENT
+    if state.value in (2, 3, 4):  # QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE
+        return True
+    import win32gui
+
+    try:
+        hwnd = win32gui.GetForegroundWindow()
+        if not hwnd or win32gui.GetClassName(hwnd) in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+            return False  # the desktop and the taskbar span the screen too
+        monitor = win32api.GetMonitorInfo(win32api.MonitorFromWindow(hwnd, 2))["Monitor"]
+        return covers(win32gui.GetWindowRect(hwnd), monitor)
+    except Exception:
+        return False
+
+
+def system_busy():
+    """A fullscreen game or app is in front, or RAM is nearly full."""
+    return fullscreen_app() or win32api.GlobalMemoryStatusEx()["MemoryLoad"] >= RAM_BUSY_PERCENT
 
 
 def load_audio(path):
@@ -559,8 +580,8 @@ class Engine:
         self._asr = self._loaded = self._diarizer = self._watcher = None
         self._cpu_asr = None  # stands in for the GPU model on a phrase CUDA failed on
         self.provider = None  # where the loaded model runs: "cpu" or "cuda"
-        self._terms = []  # the vocabulary the loaded model was built with
-        self._setting = None  # the device setting (auto | cuda | cpu) it was loaded under
+        self._key = None  # (model, device setting, vocabulary, gaming) the loaded model was built for
+        self.gaming = False  # Auto and a fullscreen app in front at the last hotkey press: run on the CPU
         self.model_id = None  # None follows the selection in config.json; `--model` pins it
         self.last_used = time.monotonic()
 
@@ -578,7 +599,10 @@ class Engine:
                     shutil.rmtree(MODELS / files["dir"])
 
     def load(self):
+        """At the hotkey press. In Auto, a fullscreen game in front sends this dictation to the CPU; checked
+        here only, so a game going fullscreen mid-dictation does not swap the model under it."""
         with self._lock:
+            self.gaming = provider_setting() == "auto" and fullscreen_app()
             self._recognizer()
             self.last_used = time.monotonic()
 
@@ -609,24 +633,28 @@ class Engine:
             self._watcher.start()
         wanted, setting = self.wanted, provider_setting()
         terms = [t for t, _ in vocabulary()] if CATALOG[wanted].get("qwen3") else hotword_terms()
-        # Another model, another device in the tray, or an edited vocabulary: reload.
-        if self._asr is None or (self._loaded, self._setting, self._terms) != (wanted, setting, terms):
+        # Another model, another device in the tray, a game started or left, or an edited vocabulary: reload.
+        key = (wanted, setting, terms, self.gaming)
+        if self._asr is None or self._key != key:
             self._asr = self._cpu_asr = None  # free the old model first: never two in RAM
             ensure_models(wanted)
             import sherpa_onnx
 
             provider, note = pick_provider(setting, cuda_build(), setting != "cpu" and cuda_build() and cuda_error())
+            files = None
             if provider == "cuda" and "gpu" not in CATALOG[wanted]:
                 provider = "cpu"  # measured: int8 models run no faster on the GPU than on the CPU
+            elif provider == "cuda" and self.gaming:  # whatever build is on disk: never a download mid-game
+                provider, files, note = "cpu", _cpu_files(wanted), "a fullscreen app is in front, the GPU is left to it"
             started = time.monotonic()
             try:
-                self._asr = _create(sherpa_onnx, wanted, provider)
+                self._asr = _create(sherpa_onnx, wanted, provider, files)
             except Exception as e:
                 if provider == "cpu":
                     raise
                 provider, note = "cpu", f"CUDA failed ({e}); using the CPU"
                 self._asr = _create(sherpa_onnx, wanted, provider, _cpu_files(wanted))
-            self._loaded, self._setting, self._terms, self.provider = wanted, setting, terms, provider
+            self._loaded, self._key, self.provider = wanted, key, provider
             logging.getLogger("voicely").info("%s loaded on %s in %.1f s%s", wanted, provider,
                                               time.monotonic() - started, f" ({note})" if note else "")
             if note:

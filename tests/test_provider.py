@@ -36,6 +36,7 @@ try:
     engine.ensure_models = lambda *a, **k: None
     engine.cuda_build = lambda: True
     engine.cuda_error = lambda: None
+    engine.fullscreen_app = lambda: False  # not whatever game is on this desktop (see test_gaming.py)
     engine._create = lambda sherpa, model_id, provider, files=None: built.append(provider) or object()
     e = engine.Engine()
     e.model_id = "parakeet-ultra"

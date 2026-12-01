@@ -32,7 +32,7 @@ DEFAULTS = {"hotkey": "alt+space", "output": "cursor"}
 HOTKEY_PRESETS = [("Alt+Space (default)", "alt+space"), ("Ctrl+Space", "ctrl+space")]
 OUTPUTS = {"cursor": "Insert at Cursor", "clipboard": "Copy to Clipboard"}
 # config.json "provider": where the speech model runs.
-DEVICES = {"auto": "Auto (GPU when available)", "cuda": "GPU (CUDA)", "cpu": "CPU"}
+DEVICES = {"auto": "Auto (GPU; CPU while a game is fullscreen)", "cuda": "GPU (CUDA)", "cpu": "CPU"}
 DEVICE_SHORT = {"auto": "Auto", "cuda": "GPU", "cpu": "CPU"}
 
 
@@ -824,6 +824,8 @@ class App:
             text = f"Device: {DEVICE_SHORT[engine.provider_setting()]}"
             if _engine.is_loaded(_engine.wanted):  # where the loaded model really runs (Auto may mean CPU)
                 text += f" · running on {'GPU' if _engine.provider == 'cuda' else 'CPU'}"
+                if _engine.provider == "cpu" and _engine.gaming:
+                    text += " (fullscreen app)"
             return text
 
         menu = Menu(

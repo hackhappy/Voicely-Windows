@@ -28,8 +28,17 @@ a, items = tray(cuda_build=True)
 device = next(item for text, item in items.items() if text.startswith("Device:"))
 assert device.text == "Device: Auto"
 choices = {item.text: item for item in device.submenu.items}
-assert list(choices) == ["Auto (GPU when available)", "GPU (CUDA)", "CPU"]
-assert choices["Auto (GPU when available)"].checked and all(item.enabled for item in choices.values())
+auto = "Auto (GPU; CPU while a game is fullscreen)"
+assert list(choices) == [auto, "GPU (CUDA)", "CPU"]
+assert choices[auto].checked and all(item.enabled for item in choices.values())
+
+# The label says when the loaded model gave the GPU to a game.
+app._engine.model_id = engine.DEFAULT_MODEL
+app._engine._asr, app._engine._loaded, app._engine.provider, app._engine.gaming = object(), engine.DEFAULT_MODEL, "cpu", True
+assert device.text == "Device: Auto · running on CPU (fullscreen app)"
+app._engine.provider, app._engine.gaming = "cuda", False
+assert device.text == "Device: Auto · running on GPU"
+app._engine._asr = None
 
 choices["CPU"](a.icon)  # picking it writes config.json, which the engine reads on the next dictation
 assert engine.provider_setting() == "cpu" and choices["CPU"].checked and device.text == "Device: CPU"

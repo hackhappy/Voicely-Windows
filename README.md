@@ -82,7 +82,7 @@ The Windows voices are not yours: add your own recordings with `--clips` (a `.tx
 
 ## Settings
 
-Tray → **Device**: Auto (the GPU when installed with `-Cuda` and a GPU is present), GPU or CPU; the label shows where the loaded model really runs. Tray → **Open Logs** opens `~\.voicely\Logs`. `~\.voicely\config.json`, besides what the tray menu sets:
+Tray → **Device**: Auto (the GPU when installed with `-Cuda` and a GPU is present), GPU or CPU; the label shows where the loaded model really runs. In Auto a dictation started while a game or another app fills the screen runs on the CPU and leaves the VRAM to the game: Windows reports exclusive fullscreen, or the foreground window covers its whole monitor (borderless games). A fullscreen app also makes the model leave memory after 1 minute idle instead of 5. Tray → **Open Logs** opens `~\.voicely\Logs`. `~\.voicely\config.json`, besides what the tray menu sets:
 
 | Key | Values |
 |---|---|
