@@ -101,6 +101,10 @@ DEFAULT_MODEL = "parakeet-ultra"
 MAX_DIRECT_SECONDS = 25
 VAD_WINDOW = 512  # samples per Silero VAD step
 PAD_SECONDS = 0.2
+# A phrase is heard with its neighbours, then only its own words are kept (by their timestamps): cut apart
+# at a pause, a sentence otherwise got a period at the cut and a capital letter after it.
+CONTEXT_BEFORE, CONTEXT_AFTER = 2.0, 1.0
+WORD_TOLERANCE = 0.1  # seconds: token times come in 80 ms frames
 THREADS = max(1, (os.cpu_count() or 2) // 2)
 # A loaded Parakeet holds 0.7-1.6 GB of RAM (Whisper up to 4.3 GB), so it only stays while it is in use.
 IDLE_UNLOAD_SECONDS = 300
@@ -333,13 +337,46 @@ def padded(samples, start, length):
     return a / SR, samples[a:b]
 
 
+def uses_context(model_id):
+    """Transducers (Parakeet, GigaAM) time every token, so the context around a phrase can be cut away."""
+    model = CATALOG.get(model_id, {})
+    return not (model.get("whisper") or model.get("omnilingual") or model.get("qwen3"))
+
+
+def own_words(tokens, times, lo, hi):
+    """The tokens of the words that start in [lo, hi) seconds; a word's later pieces follow its first."""
+    kept_tokens, kept_times, keep = [], [], False
+    for i, (tok, t) in enumerate(zip(tokens, times)):
+        if i == 0 or tok.startswith((" ", "▁")):
+            keep = lo <= t < hi
+        if keep:
+            kept_tokens.append(tok)
+            kept_times.append(t)
+    return kept_tokens, kept_times
+
+
+def context(samples, a, b):
+    """Up to CONTEXT_BEFORE seconds before samples[a:b] and CONTEXT_AFTER after it."""
+    return samples[max(0, a - int(CONTEXT_BEFORE * SR)):a], samples[b:b + int(CONTEXT_AFTER * SR)]
+
+
+def capitalize_after(previous, new):
+    """Phrases decoded apart: one that follows a finished sentence starts with a capital letter."""
+    if previous and new and previous[-1]["text"].rstrip().endswith((".", "?", "!", "…")):
+        for item, key in ((new[0], "text"), *(((new[0]["words"][0], "w"),) if new[0].get("words") else ())):
+            item[key] = item[key][:1].upper() + item[key][1:]
+    return new
+
+
 class Dictation:
     """Transcribes a dictation phrase by phrase while it is recorded: by the second hotkey press only the
-    last phrase is left to decode. Feed it the microphone blocks, then call finish() for the segments."""
+    last phrase is left to decode. Feed it the microphone blocks, then call finish() for the segments.
+    A phrase waits until CONTEXT_AFTER seconds of what follows it are recorded, to be heard with them."""
 
     def __init__(self, engine):
         self.engine, self.vad = engine, new_vad()
-        self.blocks, self.pending, self.found = [], np.zeros(0, np.float32), False
+        self.blocks, self.recorded, self.unfed, self.found = [], 0, np.zeros(0, np.float32), False
+        self.waiting = []  # (start, end) samples of phrases found, not yet handed to the decoder
         self.segments, self.error, self.queue = [], None, queue.Queue()
         self.worker = threading.Thread(target=self._work, daemon=True)
         self.worker.start()
@@ -347,25 +384,37 @@ class Dictation:
     def accept(self, block):
         block = np.asarray(block, np.float32)
         self.blocks.append(block)
-        self.pending = np.concatenate([self.pending, block])
-        whole = len(self.pending) // VAD_WINDOW * VAD_WINDOW
+        self.recorded += len(block)
+        self.unfed = np.concatenate([self.unfed, block])
+        whole = len(self.unfed) // VAD_WINDOW * VAD_WINDOW
         for i in range(0, whole, VAD_WINDOW):
-            self.vad.accept_waveform(self.pending[i:i + VAD_WINDOW])
-        self.pending = self.pending[whole:]
+            self.vad.accept_waveform(self.unfed[i:i + VAD_WINDOW])
+        self.unfed = self.unfed[whole:]
         self._drain()
+        self._release()
 
     def _drain(self):
+        pad = int(PAD_SECONDS * SR)
         while not self.vad.empty():
             self.found = True
-            # The VAD reports a phrase 0.4 s after it ends, so its right-hand context is already recorded.
-            self.queue.put(padded(np.concatenate(self.blocks), self.vad.front.start, len(self.vad.front.samples)))
+            start = self.vad.front.start
+            # The VAD reports a phrase 0.4 s after it ends, so its padded end is already recorded.
+            self.waiting.append((max(0, start - pad), min(self.recorded, start + len(self.vad.front.samples) + pad)))
             self.vad.pop()
+
+    def _release(self, final=False):
+        ready = [p for p in self.waiting if final or self.recorded >= p[1] + int(CONTEXT_AFTER * SR)]
+        if ready:
+            audio = np.concatenate(self.blocks)
+            for a, b in ready:
+                self.queue.put((a / SR, audio[a:b], *context(audio, a, b)))
+            self.waiting = self.waiting[len(ready):]
 
     def _work(self):
         while (item := self.queue.get()) is not None:
             if self.error is None:
                 try:
-                    self.segments += self.engine.decode(*item)
+                    self.segments += capitalize_after(self.segments, self.engine.decode(*item))
                 except Exception as e:
                     # The traceback's frames hold the recognizer: kept, they would pin the model (and its
                     # VRAM) past the idle unload. Clearing them keeps the file and line numbers for the log.
@@ -373,10 +422,11 @@ class Dictation:
                     self.error = e
 
     def finish(self):
-        if len(self.pending):
-            self.vad.accept_waveform(self.pending)
+        if len(self.unfed):
+            self.vad.accept_waveform(self.unfed)
         self.vad.flush()
         self._drain()
+        self._release(final=True)
         audio = np.concatenate(self.blocks) if self.blocks else np.zeros(0, np.float32)
         if not self.found and len(audio) >= SR // 10 and self.engine.whole_clip_fallback(audio):
             self.queue.put((0.0, audio))
@@ -604,18 +654,22 @@ class Engine:
         if not found and self.whole_clip_fallback(samples):
             yield 0.0, samples
 
-    def decode(self, offset, chunk):
-        """One phrase -> its sentence segments, offset into the recording."""
+    def decode(self, offset, chunk, before=None, after=None):
+        """One phrase -> its sentence segments, offset into the recording; `before`/`after` are the audio
+        around it, heard as context on models with token times."""
         with self._lock:
-            segments = self._decode_safely(self._recognizer(), offset, chunk)
+            asr = self._recognizer()
+            if not uses_context(self._loaded):
+                before = after = None
+            segments = self._decode_safely(asr, offset, chunk, before, after)
             self.last_used = time.monotonic()
             return segments
 
-    def _decode_safely(self, asr, offset, chunk):
+    def _decode_safely(self, asr, offset, chunk, before=None, after=None):
         """A phrase that fails on CUDA is decoded again on the CPU; the next one tries the GPU again.
         Seen once: CUBLAS_STATUS_INVALID_VALUE on Parakeet Ultra's first MatMul, not reproducible."""
         try:
-            return self._decode(asr, offset, chunk)
+            return self._decode(asr, offset, chunk, before, after)
         except RuntimeError as e:
             if self.provider != "cuda":
                 raise
@@ -625,18 +679,28 @@ class Engine:
                 import sherpa_onnx
 
                 self._cpu_asr = _create(sherpa_onnx, self._loaded, "cpu", _cpu_files(self._loaded))
-            return self._decode(self._cpu_asr, offset, chunk)
+            return self._decode(self._cpu_asr, offset, chunk, before, after)
 
-    def _decode(self, asr, offset, chunk):
+    def _decode(self, asr, offset, chunk, before=None, after=None):
+        empty = np.zeros(0, np.float32)
+        before = empty if before is None else before
+        after = empty if after is None else after
         stream = asr.create_stream()
         # Half a second of trailing silence lets the transducer flush the last word. More changes words
         # mid-phrase (the encoder attends to all of it), so no padding to recurring lengths for cuDNN.
-        stream.accept_waveform(SR, np.concatenate([chunk, np.zeros(SR // 2, np.float32)]))
+        stream.accept_waveform(SR, np.concatenate([before, chunk, after, np.zeros(SR // 2, np.float32)]))
         asr.decode_stream(stream)
         r = stream.result
-        end = offset + len(chunk) / SR
+        lead, end = len(before) / SR, offset + len(chunk) / SR
         if r.timestamps:
-            segments = sentences(r.tokens, r.timestamps, offset, end)
+            tokens, times = r.tokens, r.timestamps
+            if len(before) or len(after):  # keep the words that start inside this phrase
+                # A phrase's first word is timed up to ~0.3 s early; the previous phrase's words start earlier
+                # still (0.4 s of silence separates phrases), so the lower bound can be that generous.
+                tokens, times = own_words(tokens, times, lead - 0.3, lead + len(chunk) / SR - WORD_TOLERANCE)
+            segments = sentences(tokens, times, offset - lead, end)
+        elif len(before) or len(after):  # no token times to cut the context away with
+            return self._decode(asr, offset, chunk)
         elif r.text.strip():  # no token timing (Whisper, Qwen3-ASR): the phrase is the segment
             segments = [{"start": offset, "end": end, "text": r.text.strip(), "words": []}]
         else:
@@ -654,7 +718,9 @@ class Engine:
             asr = self._recognizer()
             segments = []
             for offset, chunk in self._chunks(samples):
-                segments += self._decode_safely(asr, offset, chunk)
+                a = round(offset * SR)
+                before, after = context(samples, a, a + len(chunk)) if uses_context(self._loaded) else (None, None)
+                segments += capitalize_after(segments, self._decode_safely(asr, offset, chunk, before, after))
             self.last_used = time.monotonic()
             return segments
 

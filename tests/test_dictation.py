@@ -65,12 +65,20 @@ class FakeEngine(engine.Engine):
         super().__init__()
         self.decoded, self.first, self.fail = [], threading.Event(), fail
 
-    def decode(self, offset, chunk):
+    def decode(self, offset, chunk, before=None, after=None):
         if self.fail:
             raise RuntimeError("decoder crashed")
         self.decoded.append((round(offset, 2), round(len(chunk) / SR, 2)))
+        self.context.append((round(len(before) / SR, 2), round(len(after) / SR, 2)))
         self.first.set()
-        return [{"start": offset, "end": offset + len(chunk) / SR, "text": f"phrase{len(self.decoded)}", "words": []}]
+        return [{"start": offset, "end": offset + len(chunk) / SR, "text": self.texts.pop(0) if self.texts
+                 else f"phrase{len(self.decoded)}", "words": []}]
+
+    context, texts = None, None
+
+    def reset(self):
+        self.context, self.texts = [], []
+        return self
 
 
 # A short clip with a pause is no longer decoded whole: a language switch after the pause used to vanish.
@@ -83,15 +91,29 @@ quiet = np.full(SR, 0.0, np.float32)
 assert [len(c) for _, c in e._chunks(quiet)] == [SR]
 assert list(e._chunks(np.zeros(30 * SR, np.float32))) == []  # but long silence is just silence
 
-# While recording: the first phrase is decoded before the hotkey is pressed again.
-e = FakeEngine()
+# While recording: the first phrase is decoded before the hotkey is pressed again, once a second of what
+# follows it is recorded too: each phrase is heard with up to 2 s before it and 1 s after it as context,
+# so a sentence cut by a pause neither ends nor starts anew at the cut.
+e = FakeEngine().reset()
 d = engine.Dictation(e)
 for block in np.split(np.concatenate([pause, speech, pause]), 60):  # 50 ms blocks, as Capture delivers them
     d.accept(block)
+assert not e.first.wait(0.3), "decoded before the context after the phrase was recorded"
+d.accept(pause)
 assert e.first.wait(5), "the first phrase waited for the end of the recording"
 d.accept(speech)
 segments = d.finish()
-assert [s["text"] for s in segments] == ["phrase1", "phrase2"] and e.decoded == [(0.8, 1.4), (2.8, 1.2)]
+assert [s["text"] for s in segments] == ["phrase1", "phrase2"]
+assert e.decoded == [(0.8, 1.4), (3.8, 1.2)]
+assert e.context == [(0.8, 1.0), (2.0, 0.0)]  # at the stop the last phrase has nothing after it
+
+# Phrases are joined as one text: after a finished sentence the next phrase starts with a capital letter.
+e = FakeEngine().reset()
+e.texts = ["Основная проблема в видеопамяти.", "она у меня зафиксирована", "и поменять её нельзя"]
+d = engine.Dictation(e)
+d.accept(np.concatenate([speech, pause, pause, speech, pause, pause, speech]))
+assert [s["text"] for s in d.finish()] == ["Основная проблема в видеопамяти.", "Она у меня зафиксирована",
+                                           "и поменять её нельзя"]
 
 # Every phrase gets exactly half a second of trailing silence, on any device. Padding to whole seconds on
 # CUDA (to reuse cuDNN's tuned kernels) changed words mid-phrase: the encoder attends to the whole input.
@@ -131,7 +153,7 @@ class LeakyEngine(engine.Engine):
         super().__init__()
         self.model = Model()
 
-    def decode(self, offset, chunk):
+    def decode(self, offset, chunk, before=None, after=None):
         model = self.model  # noqa: F841  (a decoding frame holds the recognizer, as Engine._decode does)
         raise RuntimeError("CUBLAS failure 7")
 
