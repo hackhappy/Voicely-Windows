@@ -3,6 +3,8 @@ import json
 import os
 import shutil
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 home = Path(tempfile.mkdtemp())
@@ -30,6 +32,34 @@ try:
     os.environ["VOICELY_PROVIDER"] = "GPU"  # "gpu" is what people type
     assert engine.provider_setting() == "cuda"
     os.environ.pop("VOICELY_PROVIDER")
+
+    # cuda_error() probes exactly once even when several threads race at startup (tray menu + main thread).
+    calls = []
+    real_probe = engine._probe_cuda
+
+    def slow_probe():
+        calls.append(1)
+        time.sleep(0.05)
+        return "probe result"
+
+    barrier = threading.Barrier(4)
+    results = [None] * 4
+
+    def worker(i):
+        barrier.wait()
+        results[i] = engine.cuda_error()
+
+    engine._probe_cuda = slow_probe
+    engine._cuda.clear()
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    engine._probe_cuda = real_probe
+    engine._cuda.clear()
+    assert calls == [1], f"_probe_cuda ran {len(calls)} times, expected 1"
+    assert results == ["probe result"] * 4
 
     # Switching the device in the tray reloads the model on the next dictation.
     built = []

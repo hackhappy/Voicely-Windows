@@ -173,14 +173,16 @@ def _cuda_dirs():
 
 
 _cuda = {}
+_cuda_lock = threading.Lock()  # one thread probes; others wait, so DLL search order stays consistent
 
 
 def cuda_error():
     """None when an NVIDIA GPU and every DLL the CUDA provider needs load; else what is missing. Checked once."""
-    if "error" in _cuda:
-        return _cuda["error"]
-    _cuda["error"] = error = _probe_cuda()
-    return error
+    with _cuda_lock:
+        if "error" in _cuda:
+            return _cuda["error"]
+        _cuda["error"] = error = _probe_cuda()
+        return error
 
 
 def _probe_cuda():
@@ -695,7 +697,8 @@ class Engine:
 
     def _decode_safely(self, asr, offset, chunk, before=None, after=None):
         """A phrase that fails on CUDA is decoded again on the CPU; the next one tries the GPU again.
-        Seen once: CUBLAS_STATUS_INVALID_VALUE on Parakeet Ultra's first MatMul, not reproducible."""
+        Happened when cublas and cublasLt loaded from different CUDA 12 copies (CUBLAS_STATUS_INVALID_VALUE);
+        cuda_error() now prevents that."""
         try:
             return self._decode(asr, offset, chunk, before, after)
         except RuntimeError as e:

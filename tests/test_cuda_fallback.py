@@ -1,6 +1,7 @@
 """A phrase that fails on CUDA is decoded again on the CPU instead of failing the dictation; the next
-phrase tries the GPU again. Seen once: "CUBLAS failure 7: CUBLAS_STATUS_INVALID_VALUE" on Parakeet Ultra's
-first MatMul, not reproducible on the same audio. Run: python tests/test_cuda_fallback.py"""
+phrase tries the GPU again. Happens when cublas and cublasLt load from different CUDA 12 copies,
+with CUBLAS_STATUS_INVALID_VALUE; cuda_error() now prevents that, and the CPU fallback stays as a
+safety net. Run: python tests/test_cuda_fallback.py"""
 import os
 import tempfile
 import types
