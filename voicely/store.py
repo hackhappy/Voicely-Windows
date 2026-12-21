@@ -219,6 +219,45 @@ def preview(path, n=80):
     return text[:n] + ("…" if len(text) > n else "")
 
 
+def _flat(path):
+    """Transcript text like preview: header dropped, all whitespace collapsed to single spaces."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if text.startswith("---"):
+        text = text.split("\n---", 1)[-1]
+    return " ".join(text.split())
+
+
+def _fold(text):
+    # lower() and ё->е keep the string length, so a match position maps onto the original text
+    return text.lower().replace("ё", "е")
+
+
+def search(query, kind=None):
+    """[(kind, id, path, mtime, snippet)] in entries() order, for transcripts whose text contains the phrase."""
+    q = _fold(" ".join(query.split()))
+    if not q:
+        return []
+    out = []
+    for k, i, p, m in entries(kind):
+        raw = _flat(p)
+        at = _fold(raw).find(q)
+        if at < 0:
+            continue
+        left, right = max(0, at - 40), min(len(raw), at + len(q) + 40)
+        snippet = ("…" if left > 0 else "") + raw[left:right] + ("…" if right < len(raw) else "")
+        out.append((k, i, p, m, snippet))
+    return out
+
+
+def search_text(rows, query, limit=None):
+    rows = rows[:limit] if limit is not None else rows
+    if not rows:
+        return f"No transcripts mention '{query}'"
+    return "\n".join(
+        f"{datetime.fromtimestamp(m):%Y-%m-%d %H:%M}  {k[:-1]:<9}  {i}  {sn}" for k, i, p, m, sn in rows
+    )
+
+
 def list_text(rows, limit=None):
     rows = rows[:limit] if limit is not None else rows
     if not rows:

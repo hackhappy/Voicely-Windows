@@ -5,7 +5,7 @@ Windows port of [Voicely](https://github.com/StulkovLD/Voicely) (macOS, Swift; v
 - **Dictation** — `Alt+Space`, speak, `Alt+Space` again: text lands at the caret (clipboard + Ctrl+V with your clipboard restored and kept out of Win+V history; typed into terminals). No target → it stays on the clipboard, the pill says "press Ctrl+V".
 - **Calls** — tray → Record Call: microphone + system audio (WASAPI loopback), mixed, transcribed, diarized; your voice is `You`.
 - **Files** — tray → Transcribe File..., or `voicely transcribe <file> [--diarize]`.
-- **MCP** — `voicely mcp` (tools: `transcribe_file`, `list_transcripts`, `get_transcript`, `get_last_call`); `voicely connect` registers it with Claude Code / Codex / Cursor.
+- **MCP** — `voicely mcp` (tools: `transcribe_file`, `list_transcripts`, `search_transcripts`, `get_transcript`, `get_last_call`); `voicely connect` registers it with Claude Code / Codex / Cursor.
 - **Offline** — every model below runs on-device; speakers are separated with pyannote segmentation 3.0 + WeSpeaker.
 
 ## Install / update
@@ -109,6 +109,7 @@ voicely download [<id>]
 voicely compare <files or folders> [--models <id>,<id>]
 voicely eval [--models <id>,<id>] [--clips <folder>]
 voicely list [dictations|calls|files] [--json]
+voicely search <text> [dictations|calls|files] [--json]
 voicely show <id|last|last-call|last-file|last-dictation>
 voicely status | mcp | connect [claude|codex|cursor]
 ```

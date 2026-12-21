@@ -105,6 +105,18 @@ def cmd_list(a):
         print(store.list_text(rows))
 
 
+def cmd_search(a):
+    kind = store.kind_from(a.kind) if a.kind else None
+    if a.kind and not kind:
+        sys.exit(f"Unknown kind '{a.kind}'. Use dictations | calls | files.")
+    rows = store.search(a.query, kind)
+    if a.json:
+        print(json.dumps([{"id": i, "kind": k, "modified": datetime.fromtimestamp(m).isoformat(timespec="seconds"),
+                           "path": str(p), "snippet": sn} for k, i, p, m, sn in rows], ensure_ascii=False, indent=2))
+    else:
+        print(store.search_text(rows, a.query))
+
+
 def cmd_show(a):
     kind = "calls" if a.call else "dictations" if a.dictation else "files" if a.file else None
     entry = store.resolve(a.id, kind)
@@ -188,6 +200,12 @@ def cmd_mcp(a):
         return store.list_text(store.entries(kind), max(0, limit))
 
     @server.tool()
+    def search_transcripts(query: str, kind: Kind | None = None, limit: int = 20) -> str:
+        """Search saved Voicely transcripts (dictations, calls, files) for a word or phrase, case-insensitive.
+        Returns date, kind, id and a snippet around each match, newest first; read the full text via get_transcript."""
+        return store.search_text(store.search(query, kind), query, max(0, limit))
+
+    @server.tool()
     def get_transcript(id: str, kind: Kind | None = None) -> str:
         """Read a saved transcript by id, or by alias: last | last-call | last-file | last-dictation. Returns the full text."""
         entry = store.resolve(id, kind)
@@ -228,6 +246,12 @@ def main():
     li.add_argument("kind", nargs="?", help="dictations | calls | files")
     li.add_argument("--json", action="store_true")
     li.set_defaults(fn=cmd_list)
+
+    se = sub.add_parser("search", help="Find transcripts that mention a word or phrase")
+    se.add_argument("query")
+    se.add_argument("kind", nargs="?", help="dictations | calls | files")
+    se.add_argument("--json", action="store_true")
+    se.set_defaults(fn=cmd_search)
 
     s = sub.add_parser("show", help="Print a transcript by id or alias (last, last-call, last-file, last-dictation)")
     s.add_argument("id")
