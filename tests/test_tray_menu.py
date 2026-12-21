@@ -19,7 +19,6 @@ def tray(cuda_build, cuda_error=None):
     a.mic = a.call = a.download_status = a.last_audio = None
     a.transcribing = False
     a.ui = lambda fn, *args: fn(*args)
-    a.save_config = lambda: engine.CONFIG.write_text(json.dumps(a.cfg), "utf-8")
     a.build_icon()
     return a, {item.text: item for item in a.icon.menu.items if item.text}
 
@@ -52,6 +51,20 @@ assert not gpu.enabled and "install.ps1 -Cuda" in gpu.text
 a, items = tray(cuda_build=True, cuda_error="cudnn64_9.dll not found")
 gpu = next(i for t, i in items.items() if t.startswith("Device:")).submenu.items[1]
 assert not gpu.enabled and "cudnn64_9.dll" in gpu.text
+
+# A menu pick must not erase manual edits to config.json.
+a, items = tray(cuda_build=True)
+device = next(item for text, item in items.items() if text.startswith("Device:"))
+gpu = next(i for i in device.submenu.items if i.text.startswith("GPU (CUDA)"))
+assert gpu.enabled
+gpu(a.icon)  # memory now holds provider=cuda
+assert a.cfg["provider"] == "cuda"
+engine.CONFIG.write_text(json.dumps({"provider": "cpu", "hotwords": True, "model": "parakeet-ultra"}), "utf-8")
+output = next(item for text, item in items.items() if text.startswith("Output:"))
+clipboard = next(i for i in output.submenu.items if i.text == "Copy to Clipboard")
+clipboard(a.icon)
+saved = json.loads(engine.CONFIG.read_text("utf-8"))
+assert saved["output"] == "clipboard" and saved["hotwords"] is True and saved["provider"] == "cpu"
 
 items["Open Logs"](a.icon)
 assert opened == [app.LOGS] and app.LOGS.is_dir()

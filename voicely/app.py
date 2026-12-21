@@ -514,8 +514,11 @@ class App:
                 log.exception("ui call failed")
         self.root.after(30, self._pump)
 
-    def save_config(self):
-        engine.CONFIG.write_text(json.dumps(self.cfg, indent=2), "utf-8")
+    def save_config(self, key, value):
+        self.cfg[key] = value
+        cfg = engine.read_config()
+        cfg[key] = value
+        engine.CONFIG.write_text(json.dumps(cfg, indent=2), "utf-8")
         self.icon.update_menu()
 
     def notify(self, message, title="Voicely"):
@@ -682,13 +685,11 @@ class App:
             threading.Thread(target=self._download, args=(model_id,), daemon=True).start()
 
     def set_model(self, model_id):
-        self.cfg["model"] = model_id
-        self.save_config()
+        self.save_config("model", model_id)
 
     def set_provider(self, key):
         """The next dictation loads the model on this device; a missing GPU build is offered for download then."""
-        self.cfg["provider"] = key
-        self.save_config()
+        self.save_config("provider", key)
 
     def _download(self, model_id):
         name = engine.CATALOG[model_id]["name"]
@@ -740,9 +741,8 @@ class App:
 
     # settings
     def set_hotkey(self, combo):
-        self.cfg["hotkey"] = combo
         self.hotkey.set(combo)
-        self.save_config()
+        self.save_config("hotkey", combo)
 
     def hotkey_failed(self, combo):
         self.notify(f"{combo_label(combo)} is taken by another app. Pick another hotkey in the Voicely menu.")
@@ -799,8 +799,7 @@ class App:
 
         def output_item(key):
             def pick():
-                self.cfg["output"] = key
-                self.save_config()
+                self.save_config("output", key)
             return M(OUTPUTS[key], pick, checked=lambda _: self.cfg["output"] == key, radio=True)
 
         def model_item(model_id):
