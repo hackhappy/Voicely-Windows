@@ -41,6 +41,25 @@ try:
 
     engine._install_files(target, base, {"encoder.int8.onnx": good}, lambda _: None)
     assert (target / "encoder.int8.onnx").read_bytes() == b"weights"
+
+    # GPU builds: pinned fp32 files, used only when CUDA is; an int8 model gains nothing on the GPU.
+    for model_id, m in engine.CATALOG.items():
+        if "gpu" in m:
+            g = m["gpu"]
+            assert {"dir", "size", "base", "files", "encoder", "decoder", "joiner"} <= g.keys(), model_id
+            assert all(len(h) == 64 for h in g["files"].values()) and g["dir"] != m["dir"], model_id
+    assert "gpu" in engine.CATALOG[engine.DEFAULT_MODEL]
+    engine.CONFIG.write_text("{}", "utf-8")
+    ultra = engine.CATALOG["parakeet-ultra"]
+    engine.gpu_usable = lambda: True
+    assert engine.variant("parakeet-ultra") is ultra["gpu"] and engine.variant("parakeet-ultra", "cpu") is ultra
+    assert engine.variant("omnilingual-1b") is engine.CATALOG["omnilingual-1b"]  # no GPU build: stays int8
+    assert not engine.model_ready("parakeet-ultra")
+    (engine.MODELS / ultra["gpu"]["dir"]).mkdir()
+    assert engine.model_ready("parakeet-ultra") and engine.download_size("parakeet-ultra") == ultra["gpu"]["size"]
+    engine.gpu_usable = lambda: False
+    assert not engine.model_ready("parakeet-ultra")  # on the CPU it needs the int8 build
+    assert engine.download_size("parakeet-ultra") == ultra["size"]
     print("ok")
 finally:
     shutil.rmtree(home, ignore_errors=True)
