@@ -5,6 +5,7 @@ import logging
 import os
 import queue
 import re
+import shutil
 import struct
 import subprocess
 import threading
@@ -180,6 +181,19 @@ class CallRecording:
         self.silence = threading.Thread(target=self._play_silence, args=(speaker,), daemon=True)
         for t in (self.silence, self.mic, self.system):
             t.start()
+        self.tracks = {"microphone": self.mic, "system audio": self.system}
+        for cap in self.tracks.values():
+            cap.opened.wait(3)
+        lost = self.lost()
+        if len(lost) == len(self.tracks):  # a folder with no audio in it is just litter
+            self.stop()
+            shutil.rmtree(self.folder)
+            raise RuntimeError("neither the microphone nor the system audio could be opened")
+        self.reported = set(lost)  # toggle_call already announced these
+
+    def lost(self):
+        """Tracks that failed to open or died right after opening, in track order."""
+        return [name for name, cap in self.tracks.items() if cap.error or not cap.is_alive()]
 
     def _play_silence(self, speaker):
         try:
@@ -623,7 +637,25 @@ class App:
             self.notify(f"Could not start call recording: {e}")
             return
         self.refresh()
-        self.notify("Recording call: microphone + system audio.")
+        lost = self.call.lost()
+        if lost:
+            self.notify(f"Recording the call without the {lost[0]}: it could not be opened.")
+        else:
+            self.notify("Recording call: microphone + system audio.")
+        self._watch_call()
+
+    def _watch_call(self):
+        """Once a second: warn about a track that died mid-call and keep the icon title timer fresh."""
+        if not self.call:
+            self.icon.title = "Voicely"
+            return
+        for name in self.call.lost():
+            if name not in self.call.reported:
+                self.call.reported.add(name)
+                self.notify(f"The {name} stopped recording. The call goes on without it.")
+        sec = int(time.time() - self.call.started)
+        self.icon.title = f"Voicely · recording call {sec // 60:02d}:{sec % 60:02d}"
+        self.root.after(1000, self._watch_call)
 
     def _finish_call(self, folder):
         try:
@@ -791,8 +823,7 @@ class App:
         def call_text(_):
             if not self.call:
                 return "Record Call"
-            sec = int(time.time() - self.call.started)
-            return f"Stop Call Recording ({sec // 60:02d}:{sec % 60:02d})"
+            return "Stop Call Recording"
 
         def hotkey_item(name, combo):
             return M(name, lambda: self.ui(self.set_hotkey, combo), checked=lambda _: self.cfg["hotkey"] == combo, radio=True)
