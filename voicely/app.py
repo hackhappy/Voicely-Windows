@@ -361,15 +361,12 @@ def _over(dst, colour, alpha):
 
 
 class PillArt:
-    """The pill as pixels: a light glass capsule with water inside, antialiased through distance fields."""
-    # surface colour, depth colour, opacity, share of the water level, drift speed, wave number, phase
-    LAYERS = (
-        ((0.72, 0.92, 1.00), (0.58, 0.86, 0.99), 0.50, 1.00, 1.1, 0.050, 0.0),
-        ((0.50, 0.83, 0.99), (0.36, 0.74, 0.97), 0.60, 0.80, -1.6, 0.075, 1.7),
-        ((0.38, 0.76, 0.98), (0.20, 0.62, 0.94), 0.75, 0.60, 2.3, 0.100, 3.1),
-    )
+    """The pill as pixels: a light glass capsule with a glowing status ring, antialiased through distance fields."""
+    # recording-ring palette: blue, light blue, violet (held), blended around the circle and rotated by time
+    PALETTE = np.array([(0.145, 0.388, 1.00), (0.133, 0.722, 1.00), (0.651, 0.420, 1.00)], np.float32)
     GLASS, WHITE, RIM, INK = (0.97, 0.985, 1.0), (1.0, 1.0, 1.0), (0.72, 0.80, 0.88), (0.07, 0.19, 0.30)
     GLASS_OPACITY = 0.78
+    R_OUT, THICK, GLOW = 7.0, 2.5, 3.5  # ring outer radius, band thickness and glow reach in px at scale 1
 
     def __init__(self, scale=1.0):
         self.s = s = scale
@@ -388,17 +385,14 @@ class PillArt:
         self.sheen = self.inside * np.clip(1 - (self.y - self.m) / (self.h * 0.5), 0, 1) ** 2 * 0.25
         self.rim = np.clip(1.2 - np.abs(edge + 0.7), 0, 1) * 0.55
         self.box = np.s_[self.m:-self.m, self.m:-self.m]  # the capsule: all per-frame work stays in here
-        self.bx, self.by, self.mask = self.x[self.m:-self.m], self.y[self.m:-self.m], self.inside[self.box]
-        fall = np.clip((self.by - self.m - 0.3 * self.h) / (0.7 * self.h), 0, 1)[..., None]
-        self.tints = [np.asarray(top, np.float32) * (1 - fall) + np.asarray(deep, np.float32) * fall
-                      for top, deep, *_ in self.LAYERS]
+        self.r = int((self.R_OUT + 3.2 * self.GLOW + 1) * s)  # half-size of the ring window: per-frame work stays tiny
         self.label("")
 
     def label(self, text):
         from PIL import Image, ImageDraw, ImageFont
 
         font = ImageFont.truetype("seguisb.ttf", int(12 * self.s))
-        start = (self.fw - font.getlength(text) + 14 * self.s) / 2  # dot + text centred as one group
+        start = (self.fw - font.getlength(text) + 22 * self.s) / 2  # ring + text centred as one group
         canvas = Image.new("L", (self.fw, self.fh))
         ImageDraw.Draw(canvas).text((start, self.mid), text, fill=255, font=font, anchor="lm")
         glass = np.zeros((self.fh, self.fw, 4), np.float32)
@@ -409,21 +403,29 @@ class PillArt:
         self.dot_x = int(start - 11 * self.s)
 
     def frame(self, t, level, dot):
-        """Premultiplied BGRA for UpdateLayeredWindow. level 0..1 is the voice; dot is an (r, g, b) status colour."""
+        """Premultiplied BGRA for UpdateLayeredWindow. level 0..1 is the voice; dot is an (r, g, b) status colour,
+        or None while recording, when the ring runs through the blue-light blue-violet palette."""
         out = self.base.copy()
-        water = out[self.box]
-        bottom = self.m + self.h
-        for tint, (*_, opacity, share, speed, k, phase) in zip(self.tints, self.LAYERS):
-            x = self.bx / self.s * k
-            wave = 0.6 * np.sin(x + t * speed + phase) + 0.4 * np.sin(1.9 * x - 1.4 * t * speed + 2 * phase)
-            depth = self.by - (bottom - (0.30 + 0.38 * level) * self.h * share - (0.03 + 0.17 * level) * self.h * wave)
-            _over(water, tint, np.clip(depth + 0.5, 0, 1) * self.mask * opacity)
-        _over(water, self.WHITE, np.clip(1 - np.abs(depth) / (1.2 * self.s), 0, 1) * self.mask * 0.5)  # glint on the front wave
-        water[:] = self.glass + water * (1 - self.glass[..., 3:])
-        r, cy = int(6 * self.s), int(self.mid)
-        spot = np.s_[cy - r:cy + r, self.dot_x - r:self.dot_x + r]
-        radius = (3.3 + 0.5 * np.sin(t * 5)) * self.s
-        _over(out[spot], dot, np.clip(radius - np.hypot(self.x[spot[1]] - self.dot_x, self.y[spot[0]] - self.mid) + 0.5, 0, 1))
+        capsule = out[self.box]
+        capsule[:] = self.glass + capsule * (1 - self.glass[..., 3:])
+        s, cx, cy = self.s, self.dot_x, int(self.mid)
+        spot = np.s_[cy - self.r:cy + self.r, cx - self.r:cx + self.r]
+        dx = self.x[spot[1]] - cx
+        dy = self.y[spot[0]] - self.mid
+        d = np.hypot(dx, dy)
+        if dot is None:
+            p = (np.arctan2(dy, dx) / (2 * np.pi) + t / 3.0) % 1.0 * 3  # one turn every 3 s
+            i = np.floor(p).astype(int) % 3
+            f = (p - np.floor(p))[..., None]
+            rgb = self.PALETTE[i] * (1 - f) + self.PALETTE[(i + 1) % 3] * f  # violet blends back into blue
+        else:
+            rgb = np.asarray(dot, np.float32)
+        rc = (self.R_OUT - self.THICK / 2) * s
+        band = np.clip(self.THICK * s / 2 + 0.5 - np.abs(d - rc), 0, 1)
+        width = self.GLOW * s * (0.8 + 0.6 * level)  # the louder the voice, the wider and brighter the glow
+        half = self.THICK * s / 2  # glow rises across the inner half of the band and falls outside it; the centre stays white glass
+        glow = np.exp(-(np.maximum(d - rc, 0) / width) ** 2) * np.clip((d - rc + half) / half, 0, 1)
+        _over(out[spot], rgb, np.clip(band * (0.85 + 0.15 * level) + glow * (0.18 + 0.50 * level), 0, 1))
         return (out[..., [2, 1, 0, 3]] * 255).astype(np.uint8, order="C")  # raw memory for SetBitmapBits
 
 
@@ -466,7 +468,7 @@ class Overlay:
             self.win.after_cancel(self.hide_job)
             self.hide_job = None
         self.art.label(text)
-        self.dot = tuple(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+        self.dot = None if live else tuple(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))  # live: the ring runs its gradient
         self.live, self.fade_to, self.target = live, 1.0, 0.0
         self._place()
         if not self.drawing:
